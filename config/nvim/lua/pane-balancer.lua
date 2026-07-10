@@ -61,7 +61,7 @@ local function query_nvim_window_count(socket_path)
   -- Use a temporary file to get the result
   local tmp_file = vim.fn.tempname()
   local lua_cmd = string.format(
-    "lua local wins = vim.api.nvim_list_wins(); local count = 0; " ..
+    "lua local wins = vim.api.nvim_tabpage_list_wins(0); local count = 0; " ..
     "for _, win in ipairs(wins) do " ..
     "local config = vim.api.nvim_win_get_config(win); " ..
     "if config.relative == '' then " ..
@@ -110,26 +110,50 @@ local function get_pane_info_cached(pane_id)
   return info
 end
 
---- Get top-level vertical split windows (non-floating, at row 0)
---- Returns list of window IDs that are top-level vertical splits
---- Excludes special windows like quickfix and code trace (winfixheight)
+--- Get top-level vertical split windows (non-floating, at the top row)
+--- Returns list of window IDs that are top-level vertical splits, and the
+--- total width already claimed by excluded fixed windows (quickfix, file
+--- panels like diffview's, etc.) so callers can budget the remaining
+--- space instead of dividing the full pane width among them.
+--- Excludes special windows like quickfix, etc. (winfixheight)
 local function get_top_level_vertical_windows()
-  local wins = vim.api.nvim_list_wins()
-  local top_level_wins = {}
+  -- nvim_list_wins() returns windows across ALL tabpages, not just the
+  -- current one; scope to the current tabpage so other tabs (e.g. the tab
+  -- Diffview opens) don't pollute the balance calculation.
+  local wins = vim.api.nvim_tabpage_list_wins(0)
+  local candidates = {}
+  local min_row = nil
 
-  -- Collect all non-floating windows at row 0 (top-level)
+  -- Collect all non-floating windows and find the top row. This is usually
+  -- 0, but shifts down by 1 whenever a tabline is showing (e.g. Neovim's
+  -- default 'showtabline=1' renders one as soon as a 2nd tab exists, which
+  -- Diffview always creates) - hardcoding row 0 would then match nothing.
   for _, win in ipairs(wins) do
     local config = vim.api.nvim_win_get_config(win)
     if config.relative == '' then
       local pos = vim.api.nvim_win_get_position(win)
-      -- Top-level windows start at row 0
-      -- Exclude windows with winfixheight (like quickfix, code trace, etc.)
-      if pos[1] == 0 and not vim.api.nvim_win_get_option(win, "winfixheight") then
-        table.insert(top_level_wins, {
-          id = win,
-          col = pos[2],
-          width = vim.api.nvim_win_get_width(win),
-        })
+      if not min_row or pos[1] < min_row then
+        min_row = pos[1]
+      end
+      table.insert(candidates, {
+        id = win,
+        row = pos[1],
+        col = pos[2],
+        width = vim.api.nvim_win_get_width(win),
+      })
+    end
+  end
+
+  local top_level_wins = {}
+  local reserved_width = 0
+
+  -- Exclude windows with winfixheight (like quickfix, etc.)
+  for _, c in ipairs(candidates) do
+    if c.row == min_row then
+      if vim.api.nvim_win_get_option(c.id, "winfixheight") then
+        reserved_width = reserved_width + c.width
+      else
+        table.insert(top_level_wins, { id = c.id, col = c.col, width = c.width })
       end
     end
   end
@@ -137,13 +161,14 @@ local function get_top_level_vertical_windows()
   -- Sort by column position (left to right)
   table.sort(top_level_wins, function(a, b) return a.col < b.col end)
 
-  return top_level_wins
+  return top_level_wins, reserved_width
 end
 
 --- Count top-level vertical windows
 --- Only counts windows that should affect horizontal balancing
 local function count_vertical_windows()
-  return #get_top_level_vertical_windows()
+  local wins = get_top_level_vertical_windows()
+  return #wins
 end
 
 --- Get all nvim instances running in tmux panes
@@ -250,14 +275,16 @@ end
 --- Balance nvim windows within the current pane
 --- Only balances top-level vertical splits
 local function balance_nvim_windows()
-  local top_level_wins = get_top_level_vertical_windows()
+  local top_level_wins, reserved_width = get_top_level_vertical_windows()
 
   if #top_level_wins <= 1 then
     return
   end
 
-  -- Calculate equal width for each top-level vertical window
-  local total_width = vim.o.columns
+  -- Calculate equal width for each top-level vertical window, after
+  -- subtracting space already claimed by fixed-width sidebars/panels
+  -- (e.g. diffview's file panel) that were excluded above.
+  local total_width = vim.o.columns - reserved_width
   local target_width = math.floor(total_width / #top_level_wins)
 
   for _, win_info in ipairs(top_level_wins) do
@@ -346,7 +373,8 @@ function M.balance()
   balance_nvim_windows()
 
   -- Then balance tmux panes based on logical distribution
-  if bridge.in_tmux() and layout_info.num_tmux_panes and layout_info.num_tmux_panes > 1 then
+  -- Skip while a pane is zoomed: resize-pane would kick tmux out of zoom
+  if bridge.in_tmux() and layout_info.num_tmux_panes and layout_info.num_tmux_panes > 1 and not bridge.is_zoomed() then
     balance_tmux_panes(layout_info)
   end
 end
@@ -402,6 +430,17 @@ local function setup_auto_balance()
     end,
   })
 
+  -- Balance whenever the active tab changes, regardless of how it happened
+  -- (gt/gT, :tabnext, our <leader>t keymaps, mouse click, etc.) - a
+  -- different tab can need rebalancing even when its window count happens
+  -- to match the previous tab's, so this isn't gated on count comparison.
+  vim.api.nvim_create_autocmd('TabEnter', {
+    group = vim.api.nvim_create_augroup('PaneBalancerTab', { clear = true }),
+    callback = function()
+      vim.defer_fn(M.balance, M.config.defer_window_events)
+    end,
+  })
+
   -- Balance on tmux pane events (via bridge)
   if bridge.in_tmux() then
     bridge.on('pane:split', 'pane-balancer', function()
@@ -415,6 +454,11 @@ local function setup_auto_balance()
 
     bridge.on('pane:exited', 'pane-balancer', function()
       vim.defer_fn(M.balance, M.config.defer_pane_events + 50)
+    end)
+
+    -- Balance on pane zoom toggle (fires as a window layout change)
+    bridge.on('window:layout-changed', 'pane-balancer', function()
+      vim.defer_fn(M.balance, M.config.defer_pane_events)
     end)
 
     -- Balance on window resize

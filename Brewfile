@@ -46,6 +46,7 @@ brew "kotlin"
 # ============================================================================
 brew "docker-compose"           # Multi-container Docker applications
 cask "docker-desktop"           # Docker Desktop (includes daemon)
+brew "caddy"                    # Local reverse proxy (dev-env multiplexer)
 
 # ============================================================================
 # GitHub & Git Tools

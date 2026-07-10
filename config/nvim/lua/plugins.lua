@@ -44,6 +44,7 @@ vim.pack.add({
   { src = "https://github.com/echasnovski/mini.nvim" },
   { src = "https://github.com/itchyny/vim-qfedit" },
   { src = "https://github.com/tpope/vim-fugitive" },
+  { src = "https://github.com/sindrets/diffview.nvim" },
   { src = "https://github.com/kylechui/nvim-surround" },
   { src = "https://github.com/folke/zen-mode.nvim" },
   { src = "https://github.com/chentoast/marks.nvim" },
@@ -170,8 +171,8 @@ require("oil").setup({
 -- Zen mode
 require("zen-mode").setup({})
 
--- Code trace (local plugin)
-require("code-trace").setup({})
+-- Diffview
+require("diffview").setup({})
 
 -- Vim quiz (local plugin)
 require("vim-quiz").setup({})

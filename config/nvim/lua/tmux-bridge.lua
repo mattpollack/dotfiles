@@ -115,6 +115,14 @@ function M.get_pane_info(pane_id)
   }
 end
 
+--- Check if the current tmux window has a zoomed pane
+---@return boolean
+function M.is_zoomed()
+  local output = M.tmux("display-message -p '#{window_zoomed_flag}'")
+  if not output then return false end
+  return vim.trim(output) == '1'
+end
+
 --- Get current window dimensions
 ---@return table|nil
 function M.get_window_size()
@@ -147,6 +155,7 @@ M.events = {
   WINDOW_LINKED = 'window:linked',
   WINDOW_UNLINKED = 'window:unlinked',
   WINDOW_CHANGED = 'window:changed',
+  WINDOW_LAYOUT_CHANGED = 'window:layout-changed',
 
   -- session events
   SESSION_CREATED = 'session:created',

@@ -45,6 +45,10 @@ vim.keymap.set({ 'n', 'v' }, '<leader>pg',
 -- [G]IT
 vim.keymap.set('n', '<leader>gs', vim.cmd.Git, { desc = "[G]it [S]tatus" })
 vim.keymap.set('n', '<leader>gf', builtin.git_files, { desc = "[G]it [F]iles" })
+vim.keymap.set('n', '<leader>gd', vim.cmd.DiffviewOpen, { desc = "[G]it [D]iff" })
+vim.keymap.set('n', '<leader>gc', vim.cmd.DiffviewClose, { desc = "[G]it [C]lose Diff" })
+vim.keymap.set('n', '<leader>gh', function() vim.cmd.DiffviewFileHistory('%') end, { desc = "[G]it [H]istory (file)" })
+vim.keymap.set('n', '<leader>gH', vim.cmd.DiffviewFileHistory, { desc = "[G]it [H]istory (repo)" })
 
 -- [L]SP
 local function lsp_keymaps(opts)
@@ -117,15 +121,12 @@ vim.keymap.set('n', '<leader>z', function()
   })
 end, { desc = "[Z]en mode toggle (single buffer only)" })
 
--- Code [T]race
-local trace = require('code-trace')
-vim.keymap.set('n', '<leader>tt', trace.toggle_traces, { desc = "Code [T]race: [T]oggle [T]races" })
-vim.keymap.set('n', '<leader>ta', trace.mark_level(0), { desc = "Code [T]race: M[a]rk Level 1" })
-vim.keymap.set('n', '<leader>ts', trace.mark_level(1), { desc = "Code [T]race: Mark Level 2 ([s])" })
-vim.keymap.set('n', '<leader>td', trace.mark_level(2), { desc = "Code [T]race: Mark Level 3 ([d])" })
-vim.keymap.set('n', '<leader>tf', trace.mark_level(3), { desc = "Code [T]race: Mark Level 4 ([f])" })
-vim.keymap.set('n', '<leader>tr', trace.reformat_traces, { desc = "Code [T]race: [R]eformat/align paths" })
-vim.keymap.set('n', '<leader>tc', trace.clear_traces, { desc = "Code [T]race: [C]lear all" })
+-- [T]ab
+vim.keymap.set('n', '<leader>tn', vim.cmd.tabnew, { desc = "[T]ab [N]ew" })
+vim.keymap.set('n', '<leader>tc', vim.cmd.tabclose, { desc = "[T]ab [C]lose" })
+vim.keymap.set('n', '<leader>to', vim.cmd.tabonly, { desc = "[T]ab [O]nly (close others)" })
+vim.keymap.set('n', '<leader>th', vim.cmd.tabprevious, { desc = "[T]ab previous ([h])" })
+vim.keymap.set('n', '<leader>tl', vim.cmd.tabnext, { desc = "[T]ab next ([l])" })
 
 -- [M]arks
 -- vim.keymap.set('n', '<leader>m', 'm', { desc = "[M]ark: Set mark [x]" })

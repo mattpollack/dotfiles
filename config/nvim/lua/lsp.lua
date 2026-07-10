@@ -168,7 +168,7 @@ vim.lsp.enable('eslint')
 
 vim.diagnostic.config({
   virtual_text = false,
-  virtual_lines = { current_line = true },
+  virtual_lines = false,
   signs = true,
   underline = true,
 })
