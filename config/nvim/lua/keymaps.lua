@@ -116,7 +116,7 @@ vim.keymap.set("n", "<leader>hl", function() harpoon.ui:toggle_quick_menu(harpoo
 vim.keymap.set('n', '<leader>z', function()
   require("zen-mode").toggle({
     window = {
-      width = 0.60
+      width = 1.0
     }
   })
 end, { desc = "[Z]en mode toggle (single buffer only)" })
@@ -127,6 +127,11 @@ vim.keymap.set('n', '<leader>tc', vim.cmd.tabclose, { desc = "[T]ab [C]lose" })
 vim.keymap.set('n', '<leader>to', vim.cmd.tabonly, { desc = "[T]ab [O]nly (close others)" })
 vim.keymap.set('n', '<leader>th', vim.cmd.tabprevious, { desc = "[T]ab previous ([h])" })
 vim.keymap.set('n', '<leader>tl', vim.cmd.tabnext, { desc = "[T]ab next ([l])" })
+
+-- Jump to tab by index (1-9)
+for i = 1, 9 do
+  vim.keymap.set('n', '<leader>t' .. i, function() vim.cmd('tabnext ' .. i) end, { desc = "[T]ab jump to " .. i })
+end
 
 -- [M]arks
 -- vim.keymap.set('n', '<leader>m', 'm', { desc = "[M]ark: Set mark [x]" })
