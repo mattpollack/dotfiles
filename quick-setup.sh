@@ -40,6 +40,7 @@ fi
 echo "Trusting third-party Homebrew taps..."
 echo ""
 brew trust jetbrains/utils
+brew trust hashicorp/tap
 echo ""
 
 echo "Installing packages from Brewfile..."

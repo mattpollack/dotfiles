@@ -49,6 +49,13 @@ cask "docker-desktop"           # Docker Desktop (includes daemon)
 brew "caddy"                    # Local reverse proxy (dev-env multiplexer)
 
 # ============================================================================
+# Cloud & Infrastructure
+# ============================================================================
+tap "hashicorp/tap"
+brew "hashicorp/tap/terraform"  # Infrastructure as code
+brew "awscli"                   # AWS command-line interface
+
+# ============================================================================
 # GitHub & Git Tools
 # ============================================================================
 brew "gh"                       # GitHub CLI
