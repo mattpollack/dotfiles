@@ -1,0 +1,49 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>PR Folders settings</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 -apple-system, system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; }
+  h1 { font-size: 20px; }
+  h2 { font-size: 15px; margin-top: 28px; }
+  label { display: block; margin: 12px 0 4px; font-weight: 600; }
+  .hint { font-weight: 400; opacity: .6; font-size: 12px; }
+  input[type=text], input[type=password], input[type=number], select { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: transparent; color: inherit; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; }
+  .row { display: grid; grid-template-columns: 1fr 110px 2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .row input { width: 100%; box-sizing: border-box; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); background: transparent; color: inherit; cursor: pointer; }
+  button.primary { background: #2d6cdf; border-color: #2d6cdf; color: white; }
+  .check { display: flex; align-items: center; gap: 8px; margin: 10px 0; font-weight: 400; }
+  #status { margin-left: 12px; opacity: .7; }
+  code { font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>PR Folders</h1>
+<p>Each folder below becomes a Chrome tab group kept in sync with a GitHub search. Folders show as collapsible sections in vertical tabs.</p>
+
+<label for="token">GitHub token <span class="hint">fine-grained PAT with Pull requests: read, or a classic token with <code>repo</code></span></label>
+<input id="token" type="password" autocomplete="off" placeholder="github_pat_…">
+
+<label for="interval">Poll interval <span class="hint">minutes, minimum 0.5</span></label>
+<input id="interval" type="number" min="0.5" step="0.5" style="width:100px">
+
+<label class="check"><input id="collapsed" type="checkbox"> Collapse new groups when created</label>
+<label class="check"><input id="discard" type="checkbox"> Discard tabs after they load <span class="hint">keeps the title, frees memory until clicked</span></label>
+
+<h2>Folders</h2>
+<div id="folders"></div>
+<button id="add">Add folder</button>
+
+<p style="margin-top:28px"><button id="save" class="primary">Save</button><span id="status"></span></p>
+
+<h2>Query cheatsheet</h2>
+<p class="hint">
+  <code>review-requested:@me</code> · <code>author:@me</code> · <code>assignee:@me</code> · <code>involves:@me</code> · <code>mentions:@me</code> · <code>org:acme</code> · <code>repo:acme/app</code> · <code>-is:draft</code> · <code>label:needs-review</code> · <code>team-review-requested:acme/backend</code>
+</p>
+<script type="module" src="options.js"></script>
+</body>
+</html>

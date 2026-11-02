@@ -1,9 +1,34 @@
 --- pane-balancer.lua
---- Auto-balance tmux panes and nvim windows for equal horizontal spacing
---- Accounts for nested nvim windows within tmux panes
+--- Auto-balance multiplexer panes and nvim windows for equal horizontal spacing
+--- Accounts for nested nvim windows within mux panes.
+--- Works with tmux (via tmux-bridge) or WezTerm's native multiplexer (via
+--- wezterm-bridge); whichever nvim is actually running inside is used.
 
 local M = {}
-local bridge = require('tmux-bridge')
+
+--- Pick the multiplexer bridge for this nvim instance. tmux wins when both
+--- are present (nvim inside tmux inside wezterm) since tmux owns the pane
+--- nvim actually lives in; wezterm only sees the tmux client.
+local function pick_bridge()
+  local tmux = require('tmux-bridge')
+  if tmux.in_tmux() then
+    return tmux
+  end
+
+  local wezterm = require('wezterm-bridge')
+  if wezterm.in_wezterm() then
+    return wezterm
+  end
+
+  return nil
+end
+
+local bridge = pick_bridge()
+M.bridge = bridge
+
+local function in_mux()
+  return bridge ~= nil
+end
 
 M.config = {
   enabled = true,
@@ -16,8 +41,8 @@ M.config = {
   defer_resize_events = 10, -- ms to defer resize events (reduced from 50)
 }
 
---- Cache for tmux queries during a single balance operation
-local tmux_cache = {
+--- Cache for mux queries during a single balance operation
+local mux_cache = {
   panes = nil,
   pane_info = {},
 }
@@ -90,23 +115,23 @@ end
 
 --- Cached wrapper for bridge.get_panes()
 local function get_panes_cached()
-  if tmux_cache.panes then
-    return tmux_cache.panes
+  if mux_cache.panes then
+    return mux_cache.panes
   end
 
   local panes = bridge.get_panes()
-  tmux_cache.panes = panes
+  mux_cache.panes = panes
   return panes
 end
 
 --- Cached wrapper for bridge.get_pane_info()
 local function get_pane_info_cached(pane_id)
-  if tmux_cache.pane_info[pane_id] then
-    return tmux_cache.pane_info[pane_id]
+  if mux_cache.pane_info[pane_id] then
+    return mux_cache.pane_info[pane_id]
   end
 
   local info = bridge.get_pane_info(pane_id)
-  tmux_cache.pane_info[pane_id] = info
+  mux_cache.pane_info[pane_id] = info
   return info
 end
 
@@ -115,7 +140,10 @@ end
 --- total width already claimed by excluded fixed windows (quickfix, file
 --- panels like diffview's, etc.) so callers can budget the remaining
 --- space instead of dividing the full pane width among them.
---- Excludes special windows like quickfix, etc. (winfixheight)
+--- Excludes fixed-size windows: those with 'winfixwidth' (the native "protect my
+--- width" option — fixed-width sidebars like cairn's panel, file explorers,
+--- diffview) or 'winfixheight' (quickfix, etc.). Their width is reserved so the
+--- remaining windows split what's left, instead of being forced to equal shares.
 local function get_top_level_vertical_windows()
   -- nvim_list_wins() returns windows across ALL tabpages, not just the
   -- current one; scope to the current tabpage so other tabs (e.g. the tab
@@ -147,10 +175,11 @@ local function get_top_level_vertical_windows()
   local top_level_wins = {}
   local reserved_width = 0
 
-  -- Exclude windows with winfixheight (like quickfix, etc.)
+  -- Exclude fixed-size windows: 'winfixwidth' (fixed-width sidebars) or
+  -- 'winfixheight' (quickfix, etc.). Reserve their width; balance the rest.
   for _, c in ipairs(candidates) do
     if c.row == min_row then
-      if vim.api.nvim_win_get_option(c.id, "winfixheight") then
+      if vim.wo[c.id].winfixwidth or vim.wo[c.id].winfixheight then
         reserved_width = reserved_width + c.width
       else
         table.insert(top_level_wins, { id = c.id, col = c.col, width = c.width })
@@ -171,10 +200,10 @@ local function count_vertical_windows()
   return #wins
 end
 
---- Get all nvim instances running in tmux panes
+--- Get all nvim instances running in mux panes
 --- Returns a map of pane_id -> nvim_window_count
 local function get_nvim_instances_in_panes()
-  if not bridge.in_tmux() then
+  if not in_mux() then
     return {}
   end
 
@@ -213,14 +242,14 @@ local function get_nvim_instances_in_panes()
 end
 
 --- Calculate total logical panes
---- Each tmux pane with nvim contributes its window count
---- Each tmux pane without nvim contributes 1
+--- Each mux pane with nvim contributes its window count
+--- Each mux pane without nvim contributes 1
 local function calculate_logical_panes()
-  if not bridge.in_tmux() then
+  if not in_mux() then
     local vertical_wins = count_vertical_windows()
     return {
       total_logical_panes = vertical_wins,
-      tmux_panes = {},
+      mux_panes = {},
       current_pane_windows = vertical_wins,
     }
   end
@@ -230,7 +259,7 @@ local function calculate_logical_panes()
   if not panes or #panes == 0 then
     return {
       total_logical_panes = 1,
-      tmux_panes = {},
+      mux_panes = {},
       current_pane_windows = 1,
     }
   end
@@ -239,13 +268,13 @@ local function calculate_logical_panes()
 
   local current_pane = bridge.get_pane_id()
   local total_logical = 0
-  local tmux_pane_info = {}
+  local mux_pane_info = {}
 
   for _, pane_id in ipairs(panes) do
     local nvim_windows = nvim_panes[pane_id] or 0
     local logical_count = nvim_windows > 0 and nvim_windows or 1
 
-    tmux_pane_info[pane_id] = {
+    mux_pane_info[pane_id] = {
       nvim_windows = nvim_windows,
       logical_panes = logical_count,
       is_current = pane_id == current_pane,
@@ -256,15 +285,15 @@ local function calculate_logical_panes()
 
   return {
     total_logical_panes = total_logical,
-    tmux_panes = tmux_pane_info,
+    mux_panes = mux_pane_info,
     current_pane_windows = nvim_panes[current_pane] or 1,
-    num_tmux_panes = #panes,
+    num_mux_panes = #panes,
   }
 end
 
 --- Get the total available width for horizontal balancing
 local function get_total_width()
-  if not bridge.in_tmux() then
+  if not in_mux() then
     return vim.o.columns
   end
 
@@ -296,9 +325,9 @@ local function balance_nvim_windows()
   end
 end
 
---- Resize tmux panes based on logical pane distribution
-local function balance_tmux_panes(layout_info)
-  if not bridge.in_tmux() then
+--- Resize mux panes based on logical pane distribution
+local function balance_mux_panes(layout_info)
+  if not in_mux() then
     return
   end
 
@@ -307,54 +336,39 @@ local function balance_tmux_panes(layout_info)
     return
   end
 
-  local total_logical = layout_info.total_logical_panes
-
   -- Get pane list (will use cached version)
   local current_panes = get_panes_cached()
-
-  if not current_panes then
+  if not current_panes or #current_panes < 2 then
     return
   end
 
-  -- Calculate target width for each tmux pane based on its logical pane count
-  for pane_id, info in pairs(layout_info.tmux_panes) do
-    -- Verify pane still exists
-    local pane_exists = false
-    for _, pid in ipairs(current_panes) do
-      if pid == pane_id then
-        pane_exists = true
-        break
-      end
+  local total_logical = layout_info.total_logical_panes
+
+  -- Each pane separator takes a column; budget what's left among the panes.
+  local usable_width = total_width - (#current_panes - 1)
+
+  -- Target width for each pane is proportional to its logical pane count.
+  -- Keep the bridge's pane order (left to right for wezterm) since
+  -- resize_panes may need it.
+  local targets = {}
+  for _, pane_id in ipairs(current_panes) do
+    local info = layout_info.mux_panes[pane_id]
+    if info then
+      local proportion = info.logical_panes / total_logical
+      local target_width = math.floor(usable_width * proportion)
+      target_width = math.max(target_width, M.config.min_pane_width)
+      table.insert(targets, { id = pane_id, width = target_width })
     end
+  end
 
-    if not pane_exists then
-      goto continue
-    end
-
-    local proportion = info.logical_panes / total_logical
-    local target_width = math.floor(total_width * proportion)
-
-    -- Ensure minimum width
-    target_width = math.max(target_width, M.config.min_pane_width)
-
-    -- Resize the pane
-    local pane_info = get_pane_info_cached(pane_id)
-
-    if pane_info and pane_info.width then
-      local width_diff = target_width - pane_info.width
-
-      if math.abs(width_diff) > M.config.balance_threshold then
-        local resize_cmd = string.format('resize-pane -t %s -x %d', pane_id, target_width)
-        bridge.tmux(resize_cmd)
-      end
-    end
-
-    ::continue::
+  if #targets > 1 then
+    bridge.resize_panes(targets, M.config.balance_threshold)
   end
 end
 
 --- Debounce timer
 local balance_timer = nil
+local balance_due = 0
 
 --- Main balance function
 function M.balance()
@@ -363,8 +377,8 @@ function M.balance()
   end
 
   -- Clear cache at start of each balance operation
-  tmux_cache.panes = nil
-  tmux_cache.pane_info = {}
+  mux_cache.panes = nil
+  mux_cache.pane_info = {}
 
   -- Calculate the layout
   local layout_info = calculate_logical_panes()
@@ -372,25 +386,30 @@ function M.balance()
   -- Balance nvim windows first (within current pane)
   balance_nvim_windows()
 
-  -- Then balance tmux panes based on logical distribution
-  -- Skip while a pane is zoomed: resize-pane would kick tmux out of zoom
-  if bridge.in_tmux() and layout_info.num_tmux_panes and layout_info.num_tmux_panes > 1 and not bridge.is_zoomed() then
-    balance_tmux_panes(layout_info)
+  -- Then balance mux panes based on logical distribution
+  -- Skip while a pane is zoomed: resizing would kick the mux out of zoom
+  if in_mux() and layout_info.num_mux_panes and layout_info.num_mux_panes > 1 and not bridge.is_zoomed() then
+    balance_mux_panes(layout_info)
   end
 end
 
---- Debounced balance function
+--- Debounced balance function. Repeated calls coalesce into one balance;
+--- a later call never pulls the pending balance earlier than an existing
+--- longer delay asked for (e.g. pane:killed's extra settling time).
 ---@param delay number|nil Delay in ms (uses config default if nil)
 function M.balance_debounced(delay)
   delay = delay or M.config.defer_pane_events
-  
+
+  local now = vim.loop.now()
   if balance_timer then
     vim.fn.timer_stop(balance_timer)
+    delay = math.max(delay, balance_due - now)
   end
-  
+  balance_due = now + delay
+
   balance_timer = vim.fn.timer_start(delay, function()
-    M.balance()
     balance_timer = nil
+    M.balance()
   end)
 end
 
@@ -398,7 +417,9 @@ end
 function M.get_layout_info()
   local layout = calculate_logical_panes()
   return {
-    in_tmux = bridge.in_tmux(),
+    mux = bridge and bridge.name or nil,
+    in_tmux = bridge ~= nil and bridge.name == 'tmux',
+    in_wezterm = bridge ~= nil and bridge.name == 'wezterm',
     total_width = get_total_width(),
     layout = layout,
   }
@@ -441,31 +462,34 @@ local function setup_auto_balance()
     end,
   })
 
-  -- Balance on tmux pane events (via bridge)
-  if bridge.in_tmux() then
+  -- Balance on mux pane events (via whichever bridge is active). These go
+  -- through the debouncer because a single split typically arrives as a
+  -- hook event *and* a VimResized, and a wezterm balance pass costs a few
+  -- hundred ms of cli round-trips.
+  if in_mux() then
     bridge.on('pane:split', 'pane-balancer', function()
-      vim.defer_fn(M.balance, M.config.defer_pane_events)
+      M.balance_debounced(M.config.defer_pane_events)
     end)
 
-    -- For pane removal, use a longer delay to ensure tmux has updated its state
+    -- For pane removal, use a longer delay to ensure the mux has updated its state
     bridge.on('pane:killed', 'pane-balancer', function()
-      vim.defer_fn(M.balance, M.config.defer_pane_events + 50)
+      M.balance_debounced(M.config.defer_pane_events + 50)
     end)
 
     bridge.on('pane:exited', 'pane-balancer', function()
-      vim.defer_fn(M.balance, M.config.defer_pane_events + 50)
+      M.balance_debounced(M.config.defer_pane_events + 50)
     end)
 
-    -- Balance on pane zoom toggle (fires as a window layout change)
+    -- Balance on pane zoom toggle / manual resize (fires as a window layout change)
     bridge.on('window:layout-changed', 'pane-balancer', function()
-      vim.defer_fn(M.balance, M.config.defer_pane_events)
+      M.balance_debounced(M.config.defer_pane_events)
     end)
 
     -- Balance on window resize
     vim.api.nvim_create_autocmd('VimResized', {
       group = vim.api.nvim_create_augroup('PaneBalancerResize', { clear = true }),
       callback = function()
-        vim.defer_fn(M.balance, M.config.defer_resize_events)
+        M.balance_debounced(M.config.defer_resize_events)
       end,
     })
   end
@@ -478,7 +502,7 @@ function M.setup(opts)
   -- Create user commands
   vim.api.nvim_create_user_command('PaneBalance', function()
     M.balance()
-  end, { desc = 'Balance tmux panes and nvim windows' })
+  end, { desc = 'Balance mux panes and nvim windows' })
 
   vim.api.nvim_create_user_command('PaneBalanceInfo', function()
     local info = M.get_layout_info()

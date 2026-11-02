@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Kanagawa Dragon",
+  "version": "1.0",
+  "description": "Kanagawa Dragon palette for the Chrome frame, generated from dotfiles/config/chrome/theme/gen.py",
+  "theme": {
+    "colors": {
+      "frame": [13, 12, 12],
+      "frame_inactive": [18, 18, 15],
+      "toolbar": [24, 22, 22],
+      "tab_text": [197, 201, 197],
+      "tab_background_text": [166, 166, 156],
+      "tab_background_text_inactive": [122, 131, 130],
+      "bookmark_text": [166, 166, 156],
+      "toolbar_button_icon": [166, 166, 156],
+      "omnibox_background": [40, 39, 39],
+      "omnibox_text": [197, 201, 197],
+      "ntp_background": [24, 22, 22],
+      "ntp_text": [197, 201, 197],
+      "ntp_link": [139, 164, 176],
+      "button_background": [57, 56, 54]
+    },
+    "properties": {
+      "ntp_logo_alternate": 1
+    }
+  }
+}

@@ -54,6 +54,26 @@ npm install -g @mockoon/cli
 echo ""
 
 # ============================================================================
+# Claude Code MCP servers
+# ============================================================================
+
+echo "Registering Claude Code MCP servers..."
+echo ""
+if command -v claude &>/dev/null; then
+    # Neovim bridge. nvim auto-starts a per-tmux-session socket
+    # (config/nvim/lua/nvim-mcp.lua); the resolver below computes the matching
+    # socket name so Claude attaches to the right instance automatically.
+    if ! claude mcp get nvim &>/dev/null; then
+        claude mcp add nvim -s user -- "$HOME/.config/claude/bin/nvim-mcp-resolve.sh"
+    else
+        echo "  nvim MCP server already registered"
+    fi
+else
+    echo "  Skip: claude CLI not found"
+fi
+echo ""
+
+# ============================================================================
 # Helper Functions
 # ============================================================================
 

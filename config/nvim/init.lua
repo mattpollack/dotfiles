@@ -7,6 +7,8 @@ require('theme')
 require('lsp')
 require('mdserve')
 require('tmux-bridge')
+require('wezterm-bridge')
+require('nvim-mcp')
 
 -- Initialize clustering
 local cluster = require('nvim-clustering')

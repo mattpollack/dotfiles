@@ -50,6 +50,19 @@ vim.keymap.set('n', '<leader>gc', vim.cmd.DiffviewClose, { desc = "[G]it [C]lose
 vim.keymap.set('n', '<leader>gh', function() vim.cmd.DiffviewFileHistory('%') end, { desc = "[G]it [H]istory (file)" })
 vim.keymap.set('n', '<leader>gH', vim.cmd.DiffviewFileHistory, { desc = "[G]it [H]istory (repo)" })
 
+-- [C]ODE-REVIEW (cairn) — AI-guided review journeys. Entry points:
+vim.keymap.set('n', '<leader>cr', '<cmd>CairnReview<CR>', { desc = "[C]ode-review: [R]eview branch vs base" })
+vim.keymap.set('n', '<leader>cw', '<cmd>CairnReviewWorking<CR>', { desc = "[C]ode-review: [W]orking tree" })
+vim.keymap.set('n', '<leader>cs', '<cmd>CairnReviewStaged<CR>', { desc = "[C]ode-review: [S]taged" })
+vim.keymap.set('n', '<leader>cp', '<cmd>CairnReviewPR<CR>', { desc = "[C]ode-review: [P]R (infer from branch)" })
+vim.keymap.set('n', '<leader>cP', function()
+  vim.ui.input({ prompt = 'Cairn — review PR number: ' }, function(n)
+    if n and n ~= '' then vim.cmd('CairnReviewPR ' .. n) end
+  end)
+end, { desc = "[C]ode-review: [P]R by number" })
+vim.keymap.set('n', '<leader>cR', '<cmd>CairnRecompute<CR>', { desc = "[C]ode-review: clear cache + [R]ecompute" })
+vim.keymap.set('n', '<leader>cq', '<cmd>CairnClose<CR>', { desc = "[C]ode-review: [Q]uit review" })
+
 -- [L]SP
 local function lsp_keymaps(opts)
   vim.keymap.set('n', '<leader>lr', vim.lsp.buf.rename, opts)
@@ -153,36 +166,8 @@ end
 -- vim.keymap.set('n', '<leader>m{', 'm{', { desc = "[M]ark: Previous bookmark (same type)" })
 -- vim.keymap.set('n', '<leader>md=', 'dm=', { desc = "[M]ark: [D]elete bookmark under cursor" })
 
--- [M]CP
--- vim.keymap.set('n', '<leader>mc', function()
---   local socket_path = '/tmp/nvim'
---   local servers = vim.fn.serverlist()
---   local is_running = false
---
---   -- Because server list's return type isn't consistent
---   if type(servers) == 'string' then
---     is_running = (servers == socket_path)
---   elseif type(servers) == 'table' then
---     for _, server in ipairs(servers) do
---       if server == socket_path then
---         is_running = true
---         break
---       end
---     end
---   end
---
---   -- Toggle running / stopping
---   if is_running then
---     vim.fn.serverstop(socket_path)
---     vim.notify('Neovim MCP server stopped', vim.log.levels.INFO)
---   else
---     if vim.fn.serverstart(socket_path) == '' then
---       vim.notify('Failed to start Neovim server on ' .. socket_path, vim.log.levels.WARN)
---     else
---       vim.notify('Neovim MCP server listening on ' .. socket_path, vim.log.levels.INFO)
---     end
---   end
--- end, { desc = "[M]CP Toggle Server" })
+-- [M]CP: the Neovim <-> Claude Code bridge socket is now started automatically
+-- per tmux session (see lua/nvim-mcp.lua); no manual toggle needed.
 
 
 return {

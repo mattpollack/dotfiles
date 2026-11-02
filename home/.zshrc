@@ -98,3 +98,15 @@ alias alumni="cd /Users/matt/repos/alumni"
 export NVM_DIR="$HOME/.nvm"
 [ -s "/opt/homebrew/opt/nvm/nvm.sh" ] && \. "/opt/homebrew/opt/nvm/nvm.sh"  # This loads nvm
 [ -s "/opt/homebrew/opt/nvm/etc/bash_completion.d/nvm" ] && \. "/opt/homebrew/opt/nvm/etc/bash_completion.d/nvm"  # This loads nvm bash_completion
+
+# ============================================================================
+# Machine-Local Overrides
+# ============================================================================
+# Per-machine exports (AWS profiles, secrets, host-specific paths) that should
+# NOT be committed to the dotfiles repo. Create ~/.zshrc.local on each machine.
+# Sourced last so it can override anything above.
+[ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
+
+# Refuse pip installs outside a virtualenv, so the macOS system Python (pip 21.2.4) is never
+# used to install packages. Added by fix-emsign-g3.sh.
+export PIP_REQUIRE_VIRTUALENV=true

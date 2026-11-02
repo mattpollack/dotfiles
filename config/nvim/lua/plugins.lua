@@ -177,6 +177,10 @@ require("diffview").setup({})
 -- Vim quiz (local plugin)
 require("vim-quiz").setup({})
 
+-- Cairn: AI-guided code review (local plugin). Entry-point keymaps live in
+-- keymaps.lua (single source of truth), so opt out of the plugin's own bindings.
+require("cairn").setup({ keymaps = false })
+
 -- DAP (debugger)
 local dap = require('dap')
 require('dapui').setup()
