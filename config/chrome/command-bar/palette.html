@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>New Tab</title>
+<link rel="stylesheet" href="palette.css">
+</head>
+<body>
+<main>
+  <form id="form" autocomplete="off">
+    <div class="bar">
+      <span class="prompt" id="prompt">›</span>
+      <input id="q" type="text" placeholder="Search tabs, bookmarks, history, or type a URL…" autofocus spellcheck="false">
+      <kbd class="hint">&gt; commands</kbd>
+    </div>
+  </form>
+  <ul id="results" role="listbox"></ul>
+  <section id="starter">
+    <div class="row">
+      <h2>Top sites</h2>
+      <div id="topsites" class="grid"></div>
+    </div>
+    <div class="row">
+      <h2>Recently closed</h2>
+      <ul id="closed" class="list"></ul>
+    </div>
+  </section>
+  <footer>
+    <span><kbd>↑↓</kbd> move</span>
+    <span><kbd>⏎</kbd> open</span>
+    <span><kbd>⌘⏎</kbd> new tab</span>
+    <span><kbd>esc</kbd> close</span>
+  </footer>
+</main>
+<script type="module" src="palette.js"></script>
+</body>
+</html>

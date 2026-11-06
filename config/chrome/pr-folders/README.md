@@ -11,12 +11,17 @@ that stays in sync with a GitHub search query.
 2. Click the extension's **Settings** and paste a GitHub token:
    - Fine-grained PAT: *Pull requests: Read-only* on the repos you care about, or
    - Classic PAT with `repo` scope (needed for private repos).
-3. Save. Two groups appear: **Review requests** and **My PRs**.
+3. Save. Three groups appear: **Review requests**, **Reviewed, not approved**
+   (PRs you commented on or requested changes to, until you approve), and
+   **My PRs**.
 
 Pin the action to the toolbar to see a badge with the total PR count.
 
 ## Behaviour
 
+- Searches run through the GraphQL API, which also returns each reviewer's
+  latest approve/request-changes review. Folders can apply a client-side
+  filter on that: "I haven't approved" or "I requested changes".
 - Polls GitHub every 2 minutes (configurable, min 30s). Each folder is one
   search query; edit or add queries in Settings.
 - New PRs open as background tabs inside the group. By default they are

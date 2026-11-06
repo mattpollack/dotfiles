@@ -1,0 +1,13 @@
+# Kanagawa Wave with a transparent editor background, mirroring
+# config/nvim/lua/theme.lua (kanagawa transparent=true, LineNr/SignColumn bg none).
+# Inherits the bundled theme; redefining a key replaces its whole style, so
+# omitting `bg` here is what makes the surface transparent.
+inherits = "kanagawa"
+
+"ui.background" = { fg = "fujiWhite" }
+"ui.gutter" = { fg = "sumiInk6" }
+"ui.linenr" = { fg = "sumiInk6" }
+"ui.linenr.selected" = { fg = "oldWhite", modifiers = ["bold"] }
+
+# Keep opaque surfaces that need to read over a blurred terminal:
+# statusline, bufferline, popups and menus stay as in the base theme.

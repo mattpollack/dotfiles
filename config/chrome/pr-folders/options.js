@@ -1,4 +1,4 @@
-import { COLORS, DEFAULTS, getSettings, saveSettings } from './shared.js';
+import { COLORS, DEFAULTS, FILTERS, getSettings, saveSettings } from './shared.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,12 +29,23 @@ function folderRow(folder = {}) {
   query.value = folder.query || '';
   query.className = 'query';
 
+  const filter = document.createElement('select');
+  filter.className = 'filter';
+  filter.title = 'Client-side filter applied after the search';
+  for (const [value, def] of Object.entries(FILTERS)) {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = def.label;
+    o.selected = value === (folder.filter || 'none');
+    filter.append(o);
+  }
+
   const remove = document.createElement('button');
   remove.textContent = '✕';
   remove.title = 'Remove folder';
   remove.addEventListener('click', () => row.remove());
 
-  row.append(title, color, query, remove);
+  row.append(title, color, query, filter, remove);
   return row;
 }
 
@@ -54,6 +65,7 @@ async function save() {
       title: row.querySelector('.title').value.trim(),
       color: row.querySelector('.color').value,
       query: row.querySelector('.query').value.trim(),
+      filter: row.querySelector('.filter').value,
     }))
     .filter((f) => f.title && f.query);
 

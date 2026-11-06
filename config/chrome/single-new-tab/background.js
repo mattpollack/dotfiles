@@ -11,9 +11,12 @@ const NTP_URLS = new Set([
   'about:blank',
 ]);
 
+// Also treats the Command Bar extension's palette as an empty new tab.
+const EXT_NTP_RE = /^chrome-extension:\/\/[a-z]+\/(newtab|palette)\.html/;
+
 function isEmptyNewTab(tab) {
   const url = tab.pendingUrl || tab.url || '';
-  return NTP_URLS.has(url) || url === '';
+  return NTP_URLS.has(url) || url === '' || EXT_NTP_RE.test(url);
 }
 
 chrome.tabs.onCreated.addListener(async (tab) => {

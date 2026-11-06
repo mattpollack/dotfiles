@@ -1,10 +1,13 @@
-import { ALARM, getSettings, prKey } from './shared.js';
+import { ALARM, DEFAULTS, FILTERS, getSettings, prKey, saveSettings } from './shared.js';
 
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
-chrome.runtime.onInstalled.addListener(() => scheduleAndSync());
+chrome.runtime.onInstalled.addListener(async () => {
+  await migrateSettings();
+  await scheduleAndSync();
+});
 chrome.runtime.onStartup.addListener(() => scheduleAndSync());
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM) sync();
@@ -20,6 +23,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, respond) => {
     return true;
   }
 });
+
+// Add folders introduced in later versions to settings saved by earlier ones.
+async function migrateSettings() {
+  const { settings } = await chrome.storage.local.get('settings');
+  if (!settings?.folders) return;
+  const have = new Set(settings.folders.map((f) => f.id));
+  const missing = DEFAULTS.folders.filter((f) => !have.has(f.id));
+  if (!missing.length) return;
+  await saveSettings({ ...settings, folders: [...settings.folders, ...missing] });
+}
 
 async function scheduleAndSync() {
   const { intervalMinutes } = await getSettings();
@@ -84,34 +97,63 @@ chrome.tabs.onUpdated.addListener(async (tabId, info) => {
 // GitHub
 // ---------------------------------------------------------------------------
 
+const SEARCH_QUERY = `
+  query ($q: String!) {
+    viewer { login }
+    search(query: $q, type: ISSUE, first: 50) {
+      nodes {
+        ... on PullRequest {
+          title
+          url
+          number
+          updatedAt
+          isDraft
+          repository { nameWithOwner }
+          latestOpinionatedReviews(first: 100) {
+            nodes { state author { login } }
+          }
+        }
+      }
+    }
+  }
+`;
+
+// Runs one GitHub search via GraphQL. Alongside the usual PR fields this
+// returns each reviewer's latest APPROVED / CHANGES_REQUESTED review, which the
+// client-side folder filters need (the search syntax has no "approved by me").
 async function searchPRs(token, query) {
-  const url = new URL('https://api.github.com/search/issues');
-  url.searchParams.set('q', query);
-  url.searchParams.set('per_page', '50');
-  url.searchParams.set('sort', 'updated');
-  const res = await fetch(url, {
+  const res = await fetch('https://api.github.com/graphql', {
+    method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
+      'Content-Type': 'application/json',
     },
+    body: JSON.stringify({ query: SEARCH_QUERY, variables: { q: `${query} sort:updated-desc` } }),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new Error(`GitHub ${res.status}: ${body.slice(0, 200)}`);
   }
-  const data = await res.json();
-  return data.items
-    .filter((it) => it.pull_request)
-    .map((it) => ({
-      key: prKey(it.html_url),
-      url: it.html_url,
-      title: it.title,
-      number: it.number,
-      repo: it.repository_url.replace('https://api.github.com/repos/', ''),
-      updatedAt: it.updated_at,
-      draft: Boolean(it.draft),
+  const { data, errors } = await res.json();
+  if (errors?.length) throw new Error(`GitHub: ${errors.map((e) => e.message).join('; ').slice(0, 300)}`);
+
+  const me = data.viewer.login;
+  const prs = data.search.nodes
+    .filter((n) => n && n.url)
+    .map((n) => ({
+      key: prKey(n.url),
+      url: n.url,
+      title: n.title,
+      number: n.number,
+      repo: n.repository.nameWithOwner,
+      updatedAt: n.updatedAt,
+      draft: Boolean(n.isDraft),
+      opinions: n.latestOpinionatedReviews.nodes.map((r) => ({
+        state: r.state,
+        author: r.author?.login,
+      })),
     }));
+  return { me, prs };
 }
 
 // ---------------------------------------------------------------------------
@@ -140,8 +182,10 @@ async function doSync() {
 
   try {
     for (const folder of settings.folders) {
-      const prs = (await searchPRs(settings.token, folder.query)).filter((pr) => {
-        if (!pr.key || seen.has(pr.key)) return false;
+      const { me, prs: found } = await searchPRs(settings.token, folder.query);
+      const filter = FILTERS[folder.filter] || FILTERS.none;
+      const prs = found.filter((pr) => {
+        if (!pr.key || seen.has(pr.key) || !filter.test(pr, me)) return false;
         seen.add(pr.key);
         return true;
       });
