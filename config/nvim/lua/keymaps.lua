@@ -20,12 +20,6 @@ vim.keymap.set("n", "N", "Nzz")
 vim.keymap.set("n", "<C-i>", "<C-i>zz")
 vim.keymap.set("n", "<C-o>", "<C-o>zz")
 
-local options = require('options')
-
-if options.is_work_computer() then
-  vim.api.nvim_set_keymap("i", "<C-y>", 'copilot#Accept("<CR>")', { silent = true, expr = true })
-end
-
 local builtin = require('telescope.builtin')
 local telescope = require("telescope")
 
@@ -49,19 +43,6 @@ vim.keymap.set('n', '<leader>gd', vim.cmd.DiffviewOpen, { desc = "[G]it [D]iff" 
 vim.keymap.set('n', '<leader>gc', vim.cmd.DiffviewClose, { desc = "[G]it [C]lose Diff" })
 vim.keymap.set('n', '<leader>gh', function() vim.cmd.DiffviewFileHistory('%') end, { desc = "[G]it [H]istory (file)" })
 vim.keymap.set('n', '<leader>gH', vim.cmd.DiffviewFileHistory, { desc = "[G]it [H]istory (repo)" })
-
--- [C]ODE-REVIEW (cairn) — AI-guided review journeys. Entry points:
-vim.keymap.set('n', '<leader>cr', '<cmd>CairnReview<CR>', { desc = "[C]ode-review: [R]eview branch vs base" })
-vim.keymap.set('n', '<leader>cw', '<cmd>CairnReviewWorking<CR>', { desc = "[C]ode-review: [W]orking tree" })
-vim.keymap.set('n', '<leader>cs', '<cmd>CairnReviewStaged<CR>', { desc = "[C]ode-review: [S]taged" })
-vim.keymap.set('n', '<leader>cp', '<cmd>CairnReviewPR<CR>', { desc = "[C]ode-review: [P]R (infer from branch)" })
-vim.keymap.set('n', '<leader>cP', function()
-  vim.ui.input({ prompt = 'Cairn — review PR number: ' }, function(n)
-    if n and n ~= '' then vim.cmd('CairnReviewPR ' .. n) end
-  end)
-end, { desc = "[C]ode-review: [P]R by number" })
-vim.keymap.set('n', '<leader>cR', '<cmd>CairnRecompute<CR>', { desc = "[C]ode-review: clear cache + [R]ecompute" })
-vim.keymap.set('n', '<leader>cq', '<cmd>CairnClose<CR>', { desc = "[C]ode-review: [Q]uit review" })
 
 -- [L]SP
 local function lsp_keymaps(opts)
@@ -165,9 +146,6 @@ end
 -- vim.keymap.set('n', '<leader>m}', 'm}', { desc = "[M]ark: Next bookmark (same type)" })
 -- vim.keymap.set('n', '<leader>m{', 'm{', { desc = "[M]ark: Previous bookmark (same type)" })
 -- vim.keymap.set('n', '<leader>md=', 'dm=', { desc = "[M]ark: [D]elete bookmark under cursor" })
-
--- [M]CP: the Neovim <-> Claude Code bridge socket is now started automatically
--- per tmux session (see lua/nvim-mcp.lua); no manual toggle needed.
 
 
 return {

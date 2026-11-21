@@ -177,10 +177,6 @@ require("diffview").setup({})
 -- Vim quiz (local plugin)
 require("vim-quiz").setup({})
 
--- Cairn: AI-guided code review (local plugin). Entry-point keymaps live in
--- keymaps.lua (single source of truth), so opt out of the plugin's own bindings.
-require("cairn").setup({ keymaps = false })
-
 -- DAP (debugger)
 local dap = require('dap')
 require('dapui').setup()
@@ -223,9 +219,3 @@ vim.schedule(function()
 
   -- Note: vim-tmux-navigator sets up its own default keymaps (C-h/j/k/l)
 end)
-
--- Conditional plugins (AI assistants)
-local options = require('options')
-if options.is_work_computer() then
-  vim.pack.add({ { src = "https://github.com/github/copilot.vim" } })
-end
