@@ -32,6 +32,7 @@ cask "wezterm"                  # Terminal emulator
 brew "cmake"                    # Cross-platform build system
 brew "ninja"                    # Small build system
 brew "gradle"
+brew "rustup"                   # Rust toolchain manager (builds tools/pr-tour)
 
 # ============================================================================
 # Programming Languages & Runtimes

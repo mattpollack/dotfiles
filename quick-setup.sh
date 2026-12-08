@@ -161,6 +161,30 @@ fi
 echo ""
 
 # ============================================================================
+# Rust tools (tools/)
+# ============================================================================
+
+echo "Building Rust tools..."
+echo ""
+
+# Homebrew's rustup is keg-only, so it is not on PATH by default.
+RUSTUP_BIN="$BREW_PREFIX/opt/rustup/bin"
+if [ -x "$RUSTUP_BIN/rustup" ]; then
+    export PATH="$RUSTUP_BIN:$PATH"
+    rustup toolchain list | grep -q stable || rustup default stable
+    if cargo build --release --locked --manifest-path "$DOTFILES_DIR/tools/pr-tour/Cargo.toml"; then
+        mkdir -p "$HOME/.local/bin"
+        ln -sf "$DOTFILES_DIR/tools/pr-tour/target/release/pr-tour" "$HOME/.local/bin/pr-tour"
+        echo "  Link: $HOME/.local/bin/pr-tour"
+    else
+        echo "  Skip: pr-tour failed to build"
+    fi
+else
+    echo "  Skip: rustup not found"
+fi
+echo ""
+
+# ============================================================================
 # Summary
 # ============================================================================
 
