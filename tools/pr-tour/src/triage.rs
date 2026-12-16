@@ -99,6 +99,8 @@ pub struct Card {
     pub review: Option<MyReview>,
     /// I have an unsubmitted review sitting on GitHub.
     pub pending_review: bool,
+    /// Review threads nobody has resolved yet.
+    pub open_threads: usize,
 }
 
 impl Card {
@@ -383,6 +385,7 @@ fragment pr on PullRequest {
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
   latestReviews(first: 40) { nodes { author { login } state submittedAt commit { oid } } }
   pending: reviews(states: PENDING, first: 1) { totalCount }
+  reviewThreads(first: 50) { nodes { isResolved } }
 }"#;
 
 /// How long merged and closed PRs stay in Done.
@@ -456,6 +459,10 @@ fn parse_card(node: &Value, login: &str, requested: bool) -> Option<Card> {
         requested,
         review,
         pending_review: node["pending"]["totalCount"].as_u64().unwrap_or(0) > 0,
+        open_threads: node["reviewThreads"]["nodes"]
+            .as_array()
+            .map(|threads| threads.iter().filter(|t| t["isResolved"] == false).count())
+            .unwrap_or(0),
     })
 }
 
@@ -533,6 +540,7 @@ pub mod tests {
             requested: true,
             review: None,
             pending_review: false,
+            open_threads: 0,
         }
     }
 

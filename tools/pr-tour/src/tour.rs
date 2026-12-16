@@ -305,12 +305,39 @@ config and incidental changes. Group hunks by what they mean, not by file. Aim f
   - `hunks`: the hunk ids (e.g. "H3") covered by this stop, in reading order. Every hunk id in the
     diff must appear in exactly one stop.
   - `suggestions`: review comments worth posting, only where you have a concrete concern: a bug, a
-    missed requirement, a risky edge case, a divergence from the design doc, or a genuine question.
-    No praise, no restating the code, no style nits a linter would catch. Zero suggestions is a fine
-    answer for a stop. Each one is written in first person as the reviewer would post it, concise,
-    and anchored to a line that appears in this stop's hunks: `path`, `line`, and `side` ("new" for
-    added/context lines using the new line number, "old" for removed lines using the old line
-    number). `severity` is one of blocking, question, suggestion, nit.
+    missed requirement, a risky edge case, a divergence from the design doc, or a cleaner way to
+    write something. No praise, no restating the code, no style nits a linter would catch. Zero
+    suggestions is a fine answer for a stop. Each one is written in first person as the reviewer
+    would post it, concise, and anchored to a line that appears in this stop's hunks: `path`,
+    `line`, and `side` ("new" for added/context lines using the new line number, "old" for removed
+    lines using the old line number).
+
+    Commit to a position. Before writing a comment as a question, try to answer it yourself: read
+    the callers, the types, the tests, the ticket. Then post what you found, not the question.
+    - If the answer shows there is no problem, drop the comment.
+    - If it shows there is one, state it as a finding: what is wrong, the evidence (the caller,
+      input or requirement that breaks), and the change you would make. Write "This panics when
+      `items` is empty, which `sync_all` passes on first run; guard with an early return", not
+      "Could this panic when `items` is empty?" and not "Should we handle the empty case?".
+    - Do not soften a finding you verified into a question or hedge it with "might", "maybe",
+      "I wonder if", "have you considered". Hedge only the specific part you could not verify,
+      and say what that part is.
+    - When the fix replaces exactly the anchored line (and `side` is "new"), end the body with a
+      GitHub suggestion block holding the replacement line, indentation included:
+      ```suggestion
+      <the replacement line>
+      ```
+
+    `severity` says how sure you are and how much it matters:
+    - `blocking`: verified, and it must change before merge (a bug, data loss, a missed requirement).
+    - `suggestion`: verified, a concrete improvement with the change spelled out. Not a blocker.
+    - `nit`: small and certain (naming, a dead branch, a simpler expression, a misleading comment),
+      stated as the change to make. Keep these few; only ones you would bother posting yourself.
+    - `question`: the last resort, for what only the author can answer: intent, a product decision,
+      or behaviour of a system you cannot read. Say what you checked and what the answer would
+      change. If reading more code could settle it, it is not a `question`; go and read.
+    Most comments on a typical PR should be `suggestion` or `nit`; a stop full of `question`s means
+    the checking was skipped.
 
 # The diff
 
@@ -353,9 +380,11 @@ pub fn question_prompt(ctx: &QuestionContext, question: &str) -> String {
          Answer it directly, in markdown, in a few short paragraphs at most. Lead with the answer. \
          Ground it in the diff, the codebase and the ticket/docs/Slack context you already gathered; \
          read more code or context if you need to verify something rather than guessing, and say so \
-         plainly when you cannot verify. If the honest answer is that this looks like a problem \
-         worth a review comment, end with a line starting `Suggested comment:` followed by the \
-         comment as the reviewer would post it. Do not output JSON.",
+         plainly when you cannot verify. If the honest answer is that this is a problem or a \
+         worthwhile improvement, end with a line starting `Suggested comment:` followed by the \
+         comment as the reviewer would post it: a statement of what is wrong and the change to \
+         make, not a question to the author, unless only the author can know the answer. \
+         Do not output JSON.",
         stop = ctx.stop_title,
     )
 }

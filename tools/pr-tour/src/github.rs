@@ -271,8 +271,10 @@ impl Verdict {
 }
 
 /// The request body for `POST /repos/{o}/{r}/pulls/{n}/reviews`.
-pub fn review_payload(commit: &str, verdict: Verdict, comments: &[ReviewComment]) -> Value {
-    let mut body = String::new();
+/// `summary` is the review's own comment, as typed into GitHub's submit box;
+/// comments with no line to attach to follow it in the body.
+pub fn review_payload(commit: &str, verdict: Verdict, summary: &str, comments: &[ReviewComment]) -> Value {
+    let mut body = summary.trim().to_string();
     let mut inline = Vec::new();
     for c in comments {
         match c.line {
@@ -302,9 +304,10 @@ pub fn submit_review(
     pr: &PrRef,
     commit: &str,
     verdict: Verdict,
+    summary: &str,
     comments: &[ReviewComment],
 ) -> Result<String> {
-    let payload = review_payload(commit, verdict, comments).to_string();
+    let payload = review_payload(commit, verdict, summary, comments).to_string();
     let endpoint = format!("repos/{}/pulls/{}/reviews", pr.slug(), pr.number);
     let out = gh(&["api", &endpoint, "--method", "POST", "--input", "-"], Some(&payload))?;
     let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
@@ -331,6 +334,7 @@ mod tests {
         let p = review_payload(
             "abc",
             Verdict::Comment,
+            "",
             &[
                 ReviewComment { path: "a.rs".into(), line: Some((Side::New, 7)), body: "x".into() },
                 ReviewComment { path: "b.rs".into(), line: Some((Side::Old, 3)), body: "y".into() },
@@ -346,10 +350,14 @@ mod tests {
         assert!(p["body"].as_str().unwrap().contains("general"));
 
         // The verdict is the review event; an approval can be empty.
-        let approve = review_payload("abc", Verdict::Approve, &[]);
+        let approve = review_payload("abc", Verdict::Approve, "", &[]);
         assert_eq!(approve["event"], "APPROVE");
         assert_eq!(approve["comments"].as_array().unwrap().len(), 0);
-        assert_eq!(review_payload("abc", Verdict::RequestChanges, &[])["event"], "REQUEST_CHANGES");
+        assert_eq!(review_payload("abc", Verdict::RequestChanges, "", &[])["event"], "REQUEST_CHANGES");
+        // The summary leads the body; loose comments follow it.
+        let loose = [ReviewComment { path: String::new(), line: None, body: "Also this.".into() }];
+        assert_eq!(review_payload("abc", Verdict::Comment, " Looks good overall.\n", &loose)["body"], "Looks good overall.\n\nAlso this.");
+        assert_eq!(review_payload("abc", Verdict::Approve, "Ship it", &[])["body"], "Ship it");
         assert!(Verdict::Comment.needs_comments() && Verdict::RequestChanges.needs_comments());
         assert!(!Verdict::Approve.needs_comments());
     }

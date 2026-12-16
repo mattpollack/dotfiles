@@ -21,6 +21,8 @@ use crate::theme::sz;
 use crate::{
     claude::{self, Event, Request, Session},
     diff::{Diff, DiffLine, LineKind, Side},
+    discussion::{self, Discussion},
+    explain::{self, Explainer},
     github::{self, Pr, PrRef, ReviewComment, Verdict},
     highlight::{self, Span},
     input::{InputEvent, TextInput},
@@ -71,6 +73,11 @@ struct Composer {
     /// Set when the editor is changing an existing comment rather than
     /// writing a new one. It then renders inside that comment's card.
     edit: Option<EditTarget>,
+    /// Set when this is a reply in a GitHub review thread (by thread id).
+    /// Sending it posts to GitHub straight away.
+    reply: Option<String>,
+    /// Set when a question to Claude is about a GitHub thread (by thread id).
+    about: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -79,6 +86,8 @@ enum EditTarget {
     Suggestion(String),
     /// A pending comment, by index into `drafts`.
     Draft(usize),
+    /// The review's own comment, sent with the verdict.
+    Summary,
 }
 
 struct Turn {
@@ -100,6 +109,22 @@ struct Draft {
     body: String,
     /// Key of the suggestion this came from, if any.
     suggestion: Option<String>,
+}
+
+enum Explain {
+    None,
+    /// Claude is writing it; the latest thing it said it was doing.
+    Building(String),
+    /// The explainer and, per section, its rendered diagram (path, width, height in points).
+    Ready(Rc<Explainer>, Vec<Option<(PathBuf, f32, f32)>>),
+    Failed(String),
+}
+
+/// Something sent to GitHub about one review thread.
+#[derive(Clone, Debug, PartialEq)]
+enum Outgoing {
+    Reply { thread: String, body: String },
+    Resolve { thread: String, resolved: bool },
 }
 
 enum Submit {
@@ -142,7 +167,26 @@ pub struct TourApp {
     current: usize,
     visited: HashSet<usize>,
     threads: Vec<Thread>,
+    /// The PR's discussion on GitHub: review threads and the conversation.
+    discussion: Discussion,
+    /// Where each GitHub thread is shown; parallel to `discussion.threads`.
+    thread_homes: Vec<Anchor>,
+    discussion_error: Option<String>,
+    /// Resolved threads I have opened up to read.
+    unfolded: HashSet<String>,
+    /// Threads with a reply or a resolve on its way to GitHub.
+    sending: HashSet<String>,
+    thread_errors: HashMap<String, String>,
+    /// What would have been sent to GitHub, in tests.
+    #[cfg(test)]
+    outbox: Vec<Outgoing>,
     drafts: Vec<Draft>,
+    /// The review's overall comment, as in GitHub's submit box.
+    summary: String,
+    /// The product explainer (experimental), built when asked for.
+    explain: Explain,
+    show_explainer: bool,
+    explain_task: Option<Task<()>>,
     dismissed: HashSet<String>,
     composer: Option<Composer>,
     submit: Submit,
@@ -330,7 +374,19 @@ impl TourApp {
             current: 0,
             visited: HashSet::new(),
             threads: Vec::new(),
+            discussion: Discussion::default(),
+            thread_homes: Vec::new(),
+            discussion_error: None,
+            unfolded: HashSet::new(),
+            sending: HashSet::new(),
+            thread_errors: HashMap::new(),
+            #[cfg(test)]
+            outbox: Vec::new(),
             drafts: Vec::new(),
+            summary: String::new(),
+            explain: Explain::None,
+            show_explainer: false,
+            explain_task: None,
             dismissed: HashSet::new(),
             composer: None,
             submit: Submit::Idle,
@@ -363,7 +419,8 @@ impl TourApp {
                 Ok((pr, _)) => github::viewer().is_some_and(|me| me == pr.author.login),
                 Err(_) => false,
             };
-            (loaded, stack, own)
+            let discussion = loaded.is_ok().then(|| discussion::fetch(&pr_ref));
+            (loaded, stack, own, discussion)
         });
         // Screenshots and videos load on their own, so they never hold up the diff.
         let pr_ref = self.pr_ref.clone();
@@ -376,10 +433,13 @@ impl TourApp {
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            let (result, stack, own) = fetch.await;
+            let (result, stack, own, discussion) = fetch.await;
             this.update(cx, |this, cx| {
                 this.stack = stack;
                 this.own = own;
+                if let Some(discussion) = discussion {
+                    this.set_discussion(discussion, cx);
+                }
                 this.on_pr_loaded(result, cx)
             })
             .ok();
@@ -399,13 +459,16 @@ impl TourApp {
         };
         self.diff = Arc::new(crate::diff::parse(&diff_text));
         self.tour = Tour::fallback(&self.diff);
+        self.place_threads();
 
         let cached = (!self.refresh)
             .then(|| tour::load_cached(&self.pr_ref, &pr.head_ref_oid, &self.diff))
             .flatten();
         self.pr = Some(pr);
+        self.load_cached_explainer(cx);
         if let Some(cached) = cached {
             self.tour = cached.tour.reconcile(&self.diff);
+            self.place_threads();
             self.fetch_context_media(cx);
             self.session = Some(cached.session_id).filter(|s| !s.is_empty());
             self.stack_aware = cached.stack_aware;
@@ -435,7 +498,7 @@ impl TourApp {
                 &self.diff,
                 self.has_checkout,
                 self.stack.as_ref().and_then(|s| s.describe(&self.pr_ref)).as_deref(),
-            ),
+            ) + &self.discussion.prompt_section(),
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             session: Session::New,
@@ -516,6 +579,7 @@ impl TourApp {
             rehome(&mut c.anchor);
         }
         self.tour = tour;
+        self.place_threads();
         self.current = 0;
         self.visited.clear();
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -524,10 +588,18 @@ impl TourApp {
     // ── Navigation ──────────────────────────────────────────────────────────
 
     fn go(&mut self, to: usize, cx: &mut Context<Self>) {
+        if self.show_explainer && to == self.current {
+            // Leaving the explainer for the page it was opened from.
+            self.show_explainer = false;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+            return;
+        }
         if to > self.tour.stops.len() || to == self.current {
             return;
         }
         self.visited.insert(self.current);
+        self.show_explainer = false;
         self.current = to;
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -952,6 +1024,8 @@ impl TourApp {
             "j" | "n" | "right" => self.go(self.current + 1, cx),
             "k" | "p" | "left" => self.go(self.current.saturating_sub(1), cx),
             "o" => self.go(0, cx),
+            "r" => self.refresh_discussion(cx),
+            "e" => self.toggle_explainer(cx),
             "q" | "escape" => cx.emit(TourEvent::Back),
             "[" => self.open_in_stack(-1, cx),
             "]" => self.open_in_stack(1, cx),
@@ -987,7 +1061,7 @@ impl TourApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.composer = Some(Composer { anchor, mode, thread, edit: None });
+        self.composer = Some(Composer { anchor, mode, thread, edit: None, reply: None, about: None });
         self.input.update(cx, |input, cx| {
             input.placeholder = Self::placeholder(mode, thread.is_some()).into();
             input.set_text("", cx);
@@ -1005,7 +1079,14 @@ impl TourApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.composer = Some(Composer { anchor, mode: Mode::Comment, thread: None, edit: Some(target) });
+        self.composer = Some(Composer {
+            anchor,
+            mode: Mode::Comment,
+            thread: None,
+            edit: Some(target),
+            reply: None,
+            about: None,
+        });
         self.input.update(cx, |input, cx| {
             input.placeholder = "Edit the comment…".into();
             input.set_text(body, cx);
@@ -1047,7 +1128,7 @@ impl TourApp {
             InputEvent::Cancel => self.close_composer(window, cx),
             InputEvent::ToggleMode => {
                 if let Some(c) = &mut self.composer {
-                    if c.thread.is_none() && c.edit.is_none() {
+                    if c.thread.is_none() && c.edit.is_none() && c.reply.is_none() {
                         c.mode = if c.mode == Mode::Ask { Mode::Comment } else { Mode::Ask };
                         let placeholder = Self::placeholder(c.mode, false);
                         self.input.update(cx, |i, cx| {
@@ -1060,7 +1141,13 @@ impl TourApp {
             }
             InputEvent::Submit(text) => {
                 let Some(composer) = self.composer.take() else { return };
+                if let Some(thread) = composer.reply {
+                    self.send(Outgoing::Reply { thread, body: text.clone() }, cx);
+                    self.close_composer(window, cx);
+                    return;
+                }
                 match (composer.edit, composer.mode) {
+                    (Some(EditTarget::Summary), _) => self.summary = text.trim().to_string(),
                     (Some(EditTarget::Draft(ix)), _) => {
                         if let Some(draft) = self.drafts.get_mut(ix) {
                             draft.body = text.clone();
@@ -1072,7 +1159,9 @@ impl TourApp {
                         body: text.clone(),
                         suggestion: Some(key),
                     }),
-                    (None, Mode::Ask) => self.ask(composer.anchor, composer.thread, text.clone(), cx),
+                    (None, Mode::Ask) => {
+                        self.ask(composer.anchor, composer.thread, text.clone(), composer.about, cx)
+                    }
                     (None, Mode::Comment) => self.drafts.push(Draft {
                         anchor: composer.anchor,
                         body: text.clone(),
@@ -1094,7 +1183,14 @@ impl TourApp {
             .map(|l| l.text.as_str())
     }
 
-    fn ask(&mut self, anchor: Anchor, thread: Option<usize>, question: String, cx: &mut Context<Self>) {
+    fn ask(
+        &mut self,
+        anchor: Anchor,
+        thread: Option<usize>,
+        question: String,
+        about: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let ix = thread.unwrap_or_else(|| {
             self.threads.push(Thread {
                 anchor: anchor.clone(),
@@ -1119,6 +1215,13 @@ impl TourApp {
         };
         let mut prompt =
             tour::question_prompt(&QuestionContext { stop_title: &stop_title, line }, &question);
+        // Asked from a GitHub thread: Claude needs to see what was said.
+        if let Some(thread) = about.and_then(|id| self.discussion.threads.iter().find(|t| t.id == id)) {
+            prompt = format!(
+                "This question is about a review thread on the PR on GitHub:\n\n{}\n{prompt}",
+                thread.transcript()
+            );
+        }
 
         // Prefer continuing this thread; otherwise branch off the tour session,
         // which has already read the diff, ticket, docs and Slack.
@@ -1229,21 +1332,25 @@ impl TourApp {
             })
             .collect();
         let verdict = if self.own { Verdict::Comment } else { self.verdict };
-        if comments.is_empty() && verdict.needs_comments() {
+        let summary = self.summary.clone();
+        if comments.is_empty() && summary.is_empty() && verdict.needs_comments() {
             return;
         }
         self.submit = Submit::Posting;
         let (pr_ref, sha) = (self.pr_ref.clone(), pr.head_ref_oid.clone());
         let post = cx
             .background_executor()
-            .spawn(async move { github::submit_review(&pr_ref, &sha, verdict, &comments) });
+            .spawn(async move { github::submit_review(&pr_ref, &sha, verdict, &summary, &comments) });
         cx.spawn(async move |this, cx| {
             let result = post.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(url) => {
                         this.drafts.clear();
+                        this.summary.clear();
                         this.submit = Submit::Posted(url);
+                        // My comments are threads on the PR now.
+                        this.refresh_discussion(cx);
                         cx.emit(TourEvent::ReviewPosted);
                     }
                     Err(err) => this.submit = Submit::Failed(format!("{err:#}")),
@@ -1254,6 +1361,585 @@ impl TourApp {
         })
         .detach();
         cx.notify();
+    }
+
+    // ── The product explainer ───────────────────────────────────────────────
+
+    fn toggle_explainer(&mut self, cx: &mut Context<Self>) {
+        if self.pr.is_none() {
+            return;
+        }
+        self.show_explainer = !self.show_explainer;
+        self.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn load_cached_explainer(&mut self, cx: &mut Context<Self>) {
+        let Some(pr) = &self.pr else { return };
+        if let Some(found) = explain::load_cached(&self.pr_ref, &pr.head_ref_oid, &self.diff) {
+            self.install_explainer(found, cx);
+        }
+    }
+
+    /// Ask Claude for the explainer. Only ever started by hand: it is a
+    /// second piece of work on top of the tour.
+    fn start_explainer(&mut self, cx: &mut Context<Self>) {
+        let Some(pr) = &self.pr else { return };
+        if matches!(self.explain, Explain::Building(_)) {
+            return;
+        }
+        self.explain = Explain::Building("starting Claude".into());
+        let request = explain::request(
+            &self.pr_ref,
+            pr,
+            &self.diff,
+            self.cwd.clone(),
+            self.has_checkout,
+            self.session.clone(),
+            self.model.clone(),
+        );
+        let (tx, rx) = channel::unbounded();
+        let run = cx.background_executor().spawn(claude::run(request, tx));
+        self.explain_task = Some(cx.spawn(async move |this, cx| {
+            let _run = run; // dropping the task kills the claude process
+            while let Ok(event) = rx.recv().await {
+                if this.update(cx, |this, cx| this.on_explain_event(event, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn on_explain_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Started | Event::Text(_) => {}
+            Event::Activity(note) => self.explain = Explain::Building(note),
+            Event::Done { text, structured, .. } => match explain::finish(structured, &text) {
+                Ok(found) => {
+                    if let Some(pr) = &self.pr {
+                        explain::save_cached(&self.pr_ref, &pr.head_ref_oid, &self.diff, &found);
+                    }
+                    self.install_explainer(found, cx);
+                }
+                Err(err) => self.explain = Explain::Failed(format!("Claude's answer did not parse: {err}")),
+            },
+            Event::Failed(err) => self.explain = Explain::Failed(err),
+        }
+        cx.notify();
+    }
+
+    /// Show the explainer now and draw its diagrams in the background.
+    fn install_explainer(&mut self, found: Explainer, cx: &mut Context<Self>) {
+        let found = Rc::new(found);
+        self.explain = Explain::Ready(found.clone(), vec![None; found.sections.len()]);
+        cx.notify();
+        if cfg!(test) {
+            return; // no Quick Look in tests
+        }
+        let diagrams: Vec<_> = found.sections.iter().map(|s| s.diagram.clone()).collect();
+        let draw = cx.background_executor().spawn(async move {
+            diagrams
+                .iter()
+                .map(|diagram| {
+                    let diagram = diagram.as_ref()?;
+                    let png = crate::diagram::render(diagram, &explain::diagram_dir())?;
+                    // Rendered at 2x: show it at the size it was drawn for.
+                    let (_, (width, height)) = crate::diagram::svg(diagram);
+                    Some((png, width, height))
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let drawn = draw.await;
+            this.update(cx, |this, cx| {
+                if let Explain::Ready(current, images) = &mut this.explain {
+                    if Rc::ptr_eq(current, &found) {
+                        *images = drawn;
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_explainer(&self, cx: &mut Context<Self>) -> Div {
+        let mut page = div().flex().flex_col().gap_4().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(section_label("PRODUCT EXPLAINER"))
+                .child(pill("experimental", theme::violet()))
+                .child(div().flex_1())
+                .when(matches!(self.explain, Explain::Ready(..) | Explain::Failed(_)), |d| {
+                    d.child(button("explain-again", "Write it again").on_click(cx.listener(|this, _, _, cx| {
+                        this.start_explainer(cx)
+                    })))
+                }),
+        );
+        let (found, images) = match &self.explain {
+            Explain::Ready(found, images) => (found.clone(), images),
+            Explain::Building(note) => {
+                return page.child(
+                    card(theme::yellow())
+                        .child(div().text_color(theme::yellow()).child(
+                            "Claude is reading up on the parts of the product this PR touches and writing the explainer. \
+                             This takes a minute or two; the tour is still there in the meantime.",
+                        ))
+                        .child(div().truncate().font_family(theme::MONO_FONT).text_size(sz(11.5)).text_color(theme::muted()).child(note.clone())),
+                );
+            }
+            other => {
+                if let Explain::Failed(err) = other {
+                    page = page.child(card(theme::red()).child(div().text_color(theme::red()).child(err.clone())));
+                }
+                return page.child(
+                    card(theme::violet())
+                        .child(div().child(
+                            "A product-level explanation of this PR: the areas of the product it touches, how they \
+                             work today, what changes for the people who use them, with diagrams.",
+                        ))
+                        .child(div().text_size(sz(11.5)).text_color(theme::muted()).child(if self.session.is_some() {
+                            "Written by Claude on request, continuing from what it learned building the tour."
+                        } else {
+                            "Written by Claude on request. There is no tour session to build on yet, so it starts from the diff."
+                        }))
+                        .child(div().flex().child(
+                            button("explain", "Write the explainer")
+                                .debug_selector(|| "explain".into())
+                                .border_color(theme::violet())
+                                .text_color(theme::violet())
+                                .on_click(cx.listener(|this, _, _, cx| this.start_explainer(cx))),
+                        )),
+                );
+            }
+        };
+
+        page = page.child(div().text_size(sz(17.)).font_weight(FontWeight::BOLD).child(md::text(&found.headline)));
+        if !found.glossary.is_empty() {
+            page = page.child(
+                div().flex().flex_col().gap_1().child(section_label("WORDS YOU'LL SEE")).children(
+                    found.glossary.iter().map(|t| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(div().flex_none().w(sz(170.)).font_weight(FontWeight::BOLD).text_color(theme::violet()).child(t.term.clone()))
+                            .child(div().flex_1().min_w_0().text_color(theme::fg_dim()).child(md::text(&t.meaning)))
+                    }),
+                ),
+            );
+        }
+        for (ix, section) in found.sections.iter().enumerate() {
+            let mut block = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_size(sz(15.)).font_weight(FontWeight::BOLD).child(section.title.clone()))
+                .child(md::render(&section.body));
+            if let Some(diagram) = &section.diagram {
+                let mut frame = div()
+                    .id(("diagram", ix))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(div().text_size(sz(11.5)).text_color(theme::muted()).child(diagram.title.clone()));
+                frame = match images.get(ix).and_then(Option::as_ref) {
+                    Some((path, width, _)) => {
+                        let open = path.to_string_lossy().to_string();
+                        frame
+                            .cursor_pointer()
+                            .on_click(move |_, _, _| media::open_externally(&open))
+                            // An absolute width; the height follows the picture.
+                            .child(img(path.clone()).w(sz(width.min(900.))))
+                    }
+                    // Still drawing, or it could not be drawn: the diagram in words.
+                    None => frame.children(diagram.edges.iter().map(|e| {
+                        let name = |id: &str| {
+                            diagram.nodes.iter().find(|n| n.id == id).map(|n| n.label.clone()).unwrap_or_else(|| id.to_string())
+                        };
+                        div().text_size(sz(12.)).text_color(theme::fg_dim()).child(format!(
+                            "{} → {}{}",
+                            name(&e.from),
+                            name(&e.to),
+                            if e.label.is_empty() { String::new() } else { format!("  ({})", e.label) }
+                        ))
+                    })),
+                };
+                if !diagram.caption.is_empty() {
+                    frame = frame.child(div().text_size(sz(12.)).text_color(theme::fg_dim()).child(diagram.caption.clone()));
+                }
+                block = block.child(frame);
+            }
+            page = page.child(block);
+        }
+        if !found.changes.is_empty() {
+            let cell = |text: &str, color: Rgba| div().flex_1().min_w_0().text_color(color).child(md::text(text));
+            let mut table = div()
+                .flex()
+                .flex_col()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .px_2()
+                        .py_1()
+                        .bg(theme::bg_raised())
+                        .text_size(sz(10.5))
+                        .text_color(theme::muted())
+                        .child(div().w(sz(190.)).flex_none().child("WHO / WHERE"))
+                        .child(div().flex_1().child("BEFORE"))
+                        .child(div().flex_1().child("AFTER")),
+                );
+            for change in &found.changes {
+                table = table.child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .px_2()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .child(div().w(sz(190.)).flex_none().font_weight(FontWeight::BOLD).child(change.area.clone()))
+                        .child(cell(&change.before, theme::fg_dim()))
+                        .child(cell(&change.after, theme::fg())),
+                );
+            }
+            page = page.child(div().flex().flex_col().gap_1().child(section_label("BEFORE AND AFTER")).child(table));
+        }
+        let list = |label: &'static str, mark: &'static str, items: &[String]| {
+            (!items.is_empty()).then(|| {
+                div().flex().flex_col().gap_1().child(section_label(label)).children(items.iter().map(|item| {
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().flex_none().text_color(theme::violet()).child(mark))
+                        .child(div().flex_1().min_w_0().child(md::text(item)))
+                }))
+            })
+        };
+        page.children(list("TRY IT", "▸", &found.try_it))
+            .children(list("OPEN PRODUCT QUESTIONS", "?", &found.open_questions))
+    }
+
+    // ── The discussion on GitHub ────────────────────────────────────────────
+
+    pub(crate) fn set_discussion(&mut self, result: anyhow::Result<Discussion>, cx: &mut Context<Self>) {
+        match result {
+            Ok(discussion) => {
+                self.discussion = discussion;
+                self.discussion_error = None;
+                self.place_threads();
+            }
+            // Keep showing what we had.
+            Err(err) => self.discussion_error = Some(format!("{err:#}")),
+        }
+        cx.notify();
+    }
+
+    fn refresh_discussion(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) || self.pr.is_none() {
+            return;
+        }
+        let pr_ref = self.pr_ref.clone();
+        let fetch = cx.background_executor().spawn(async move { discussion::fetch(&pr_ref) });
+        cx.spawn(async move |this, cx| {
+            let result = fetch.await;
+            this.update(cx, |this, cx| this.set_discussion(result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Decide where each GitHub thread is shown: on its line when that line
+    /// is in the diff, otherwise under the first stop that touches its file,
+    /// otherwise on the overview.
+    fn place_threads(&mut self) {
+        self.thread_homes = self
+            .discussion
+            .threads
+            .iter()
+            .map(|t| {
+                if let Some((side, line)) = t.line {
+                    if self.line_text(&t.path, side, line).is_some() {
+                        return Anchor::Line { path: t.path.clone(), side, line };
+                    }
+                }
+                let stop = self.tour.stops.iter().position(|s| {
+                    s.hunks.iter().any(|id| self.diff.hunk(id).is_some_and(|h| h.path == t.path))
+                });
+                stop.map(Anchor::Stop).unwrap_or(Anchor::Overview)
+            })
+            .collect();
+    }
+
+    /// Unresolved GitHub threads shown in a stop, for its sidebar badge.
+    fn open_threads_in(&self, stop_ix: usize) -> usize {
+        let Some(stop) = self.tour.stops.get(stop_ix) else { return 0 };
+        self.discussion
+            .threads
+            .iter()
+            .zip(&self.thread_homes)
+            .filter(|(t, home)| {
+                !t.resolved
+                    && match home {
+                        Anchor::Stop(ix) => *ix == stop_ix,
+                        Anchor::Line { path, side, line } => stop.hunks.iter().any(|id| {
+                            self.diff.hunk(id).is_some_and(|h| {
+                                h.path == *path && h.lines.iter().any(|l| l.anchor() == (*side, *line))
+                            })
+                        }),
+                        Anchor::Overview => false,
+                    }
+            })
+            .count()
+    }
+
+    /// Send a reply or a resolve to GitHub, then re-read the discussion.
+    fn send(&mut self, outgoing: Outgoing, cx: &mut Context<Self>) {
+        let id = match &outgoing {
+            Outgoing::Reply { thread, .. } | Outgoing::Resolve { thread, .. } => thread.clone(),
+        };
+        self.thread_errors.remove(&id);
+        #[cfg(test)]
+        {
+            self.outbox.push(outgoing);
+            cx.notify();
+            return;
+        }
+        #[cfg(not(test))]
+        {
+            self.sending.insert(id.clone());
+            let post = cx.background_executor().spawn(async move {
+                match outgoing {
+                    Outgoing::Reply { thread, body } => discussion::reply(&thread, &body),
+                    Outgoing::Resolve { thread, resolved } => discussion::set_resolved(&thread, resolved),
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let result = post.await;
+                this.update(cx, |this, cx| {
+                    this.sending.remove(&id);
+                    match result {
+                        Ok(()) => this.refresh_discussion(cx),
+                        Err(err) => {
+                            this.thread_errors.insert(id, format!("{err:#}"));
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    fn render_comment(c: &discussion::Comment) -> Div {
+        let verdict = match c.verdict.as_deref() {
+            Some("APPROVED") => Some(("approved", theme::green())),
+            Some("CHANGES_REQUESTED") => Some(("requested changes", theme::red())),
+            Some(_) => Some(("reviewed", theme::muted())),
+            None => None,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::BOLD).text_color(theme::aqua()).child(c.author.clone()))
+                    .children(verdict.map(|(label, color)| pill(label, color)))
+                    .child(
+                        div()
+                            .text_size(sz(11.))
+                            .text_color(theme::muted())
+                            .child(format!("{} ago", crate::triage::age(crate::triage::now(), c.at))),
+                    ),
+            )
+            .when(!c.body.is_empty(), |d| d.child(md::render(&c.body).text_color(theme::fg_dim())))
+    }
+
+    /// One review thread from GitHub, with its replies and what I can do to it.
+    fn render_github_thread(&self, ix: usize, located: bool, cx: &mut Context<Self>) -> Div {
+        let thread = &self.discussion.threads[ix];
+        let id = thread.id.clone();
+        let folded = thread.resolved && !self.unfolded.contains(&id);
+        let home = self.thread_homes.get(ix).cloned().unwrap_or(Anchor::Overview);
+        let replying = self.composer.as_ref().is_some_and(|c| c.reply.as_ref() == Some(&id));
+        let sending = self.sending.contains(&id);
+
+        let location = located.then(|| match thread.line {
+            Some((_, line)) => format!("{}:{line}", thread.path),
+            None => thread.path.clone(),
+        });
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(pill("thread", if thread.resolved { theme::muted() } else { theme::aqua() }))
+            .when(thread.resolved, |d| d.child(pill("resolved", theme::green())))
+            .when(thread.outdated, |d| d.child(pill("outdated", theme::muted())))
+            .children(location.map(|l| {
+                div().font_family(theme::MONO_FONT).text_size(sz(11.5)).text_color(theme::muted()).child(l)
+            }))
+            .child(div().flex_1());
+        if folded {
+            let (first, id) = (&thread.comments[0], id.clone());
+            let line = first.body.lines().next().unwrap_or("").to_string();
+            let more = thread.comments.len() - 1;
+            return card(theme::muted()).child(
+                header
+                    .child(
+                        div().flex_1().min_w_0().truncate().text_color(theme::muted()).child(format!(
+                            "{}: {line}{}",
+                            first.author,
+                            if more > 0 { format!("  (+{more})") } else { String::new() }
+                        )),
+                    )
+                    .child(
+                        button(("unfold", ix), "Show")
+                            .debug_selector(move || format!("unfold-{ix}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.unfolded.insert(id.clone());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if !sending {
+            if thread.can_reply {
+                let (id, home) = (id.clone(), home.clone());
+                header = header.child(
+                    button(("reply", ix), "Reply")
+                        .debug_selector(move || format!("reply-{ix}"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_composer(home.clone(), Mode::Comment, None, window, cx);
+                            if let Some(c) = &mut this.composer {
+                                c.reply = Some(id.clone());
+                            }
+                            this.input.update(cx, |input, cx| {
+                                input.placeholder = "Reply on GitHub…  (posts as soon as you press enter)".into();
+                                cx.notify();
+                            });
+                        })),
+                );
+            }
+            if thread.can_resolve {
+                let (id, resolve) = (id.clone(), !thread.resolved);
+                header = header.child(
+                    button(("resolve", ix), if resolve { "Resolve" } else { "Unresolve" })
+                        .debug_selector(move || format!("resolve-{ix}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Outgoing::Resolve { thread: id.clone(), resolved: resolve }, cx)
+                        })),
+                );
+            }
+            let (about, home) = (id.clone(), home.clone());
+            header = header.child(
+                button(("discuss-thread", ix), "Ask Claude")
+                    .debug_selector(move || format!("ask-thread-{ix}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_composer(home.clone(), Mode::Ask, None, window, cx);
+                        if let Some(c) = &mut this.composer {
+                            c.about = Some(about.clone());
+                        }
+                    })),
+            );
+        }
+        let url = thread.url().to_string();
+        header = header.child(button(("thread-gh", ix), "GitHub ↗").on_click(move |_, _, cx| cx.open_url(&url)));
+
+        let mut el = card(if thread.resolved { theme::muted() } else { theme::aqua() }).child(header);
+        for c in &thread.comments {
+            el = el.child(Self::render_comment(c));
+        }
+        if sending {
+            el = el.child(div().text_size(sz(11.5)).text_color(theme::yellow()).child("Sending to GitHub…"));
+        }
+        if let Some(err) = self.thread_errors.get(&id) {
+            el = el.child(
+                div().text_size(sz(11.5)).text_color(theme::red()).child(format!("GitHub did not take that: {err}")),
+            );
+        }
+        if replying {
+            el = el.child(self.render_composer());
+        }
+        el
+    }
+
+    /// The PR-level conversation: plain comments and review summaries.
+    fn render_conversation(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.discussion.conversation.is_empty()
+            && self.discussion.threads.is_empty()
+            && self.discussion_error.is_none()
+        {
+            return None;
+        }
+        let (open, total) = (self.discussion.unresolved(), self.discussion.threads.len());
+        let mut section = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(section_label("DISCUSSION ON GITHUB"))
+                .child(div().text_size(sz(11.5)).text_color(theme::muted()).child(match total {
+                    0 => "no review threads".to_string(),
+                    _ => format!("{open} open of {total} review thread{}, shown where they apply", if total == 1 { "" } else { "s" }),
+                }))
+                .child(div().flex_1())
+                .child(button("refresh-discussion", "Refresh  r").on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_discussion(cx)
+                }))),
+        );
+        if let Some(err) = &self.discussion_error {
+            section = section.child(
+                div().text_size(sz(11.5)).text_color(theme::red()).child(format!("Could not read the discussion: {err}")),
+            );
+        }
+        for c in &self.discussion.conversation {
+            let url = c.url.clone();
+            let entry = card(theme::border())
+                .id(gpui::SharedString::from(format!("conversation-{}", c.url)))
+                .cursor_pointer()
+                .on_click(move |_, _, cx| cx.open_url(&url));
+            // Automation gets one quiet line; long comments are cut short.
+            // Either way a click opens the whole thing on GitHub.
+            let lines: Vec<&str> = c.body.lines().collect();
+            section = section.child(if c.bot {
+                entry.child(
+                    div().truncate().text_size(sz(11.5)).text_color(theme::muted()).child(format!(
+                        "{} (bot): {}",
+                        c.author,
+                        lines.iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('<')).unwrap_or(&"")
+                    )),
+                )
+            } else if lines.len() > 14 {
+                let short = discussion::Comment { body: lines[..12].join("\n"), ..c.clone() };
+                entry.child(Self::render_comment(&short)).child(
+                    div().text_size(sz(11.5)).text_color(theme::muted()).child(format!(
+                        "… {} more lines on GitHub ↗",
+                        lines.len() - 12
+                    )),
+                )
+            } else {
+                entry.child(Self::render_comment(c))
+            });
+        }
+        Some(section)
     }
 
     // ── Rendering: chrome ───────────────────────────────────────────────────
@@ -1323,6 +2009,9 @@ impl TourApp {
             )
             .children(self.stack_position().map(|(stack, at)| {
                 pill(format!("stack {}/{}  [ ]", at + 1, stack.len()), theme::violet())
+            }))
+            .children(Some(self.discussion.unresolved()).filter(|n| *n > 0).map(|n| {
+                pill(format!("{n} open thread{}", if n == 1 { "" } else { "s" }), theme::aqua())
             }))
             .children(self.pr.as_ref().map(|p| {
                 div()
@@ -1403,10 +2092,50 @@ impl TourApp {
             .border_r_1()
             .border_color(theme::border())
             .child(div().px_2().pb_1().child(section_label("TOUR")))
-            .child(entry(0, "Overview".into(), None, cx));
+            .child(entry(0, "Overview".into(), None, cx))
+            .child(
+                div()
+                    .id("explainer-entry")
+                    .debug_selector(|| "explainer-entry".into())
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(self.show_explainer, |d| d.bg(theme::select_bg()))
+                    .hover(|s| s.bg(theme::bg_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.show_explainer {
+                            this.toggle_explainer(cx)
+                        }
+                    }))
+                    .child(div().flex_none().w(sz(18.)).text_color(theme::violet()).child("✦"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(if self.show_explainer { theme::fg() } else { theme::fg_dim() })
+                            .child("Product explainer"),
+                    )
+                    .children(match &self.explain {
+                        Explain::Building(_) => Some(pill("writing…", theme::yellow())),
+                        Explain::Ready(..) => None,
+                        _ => Some(pill("beta", theme::violet())),
+                    }),
+            );
         for (i, stop) in self.tour.stops.iter().enumerate() {
             let open = self.open_suggestions(stop);
-            let badge = (open > 0).then(|| pill(open.to_string(), theme::yellow()).into_any_element());
+            let talk = self.open_threads_in(i);
+            let badge = (open > 0 || talk > 0).then(|| {
+                div()
+                    .flex()
+                    .gap_1()
+                    .when(talk > 0, |d| d.child(pill(format!("💬 {talk}"), theme::aqua())))
+                    .when(open > 0, |d| d.child(pill(open.to_string(), theme::yellow())))
+                    .into_any_element()
+            });
             list = list.child(entry(i + 1, stop.title.clone(), badge, cx));
         }
         list
@@ -1525,8 +2254,11 @@ impl TourApp {
     fn render_composer(&self) -> Div {
         let Some(c) = &self.composer else { return div() };
         let (label, color, hint) = match (&c.edit, c.mode) {
+            _ if c.reply.is_some() => ("Reply on GitHub", theme::aqua(), "enter: post now   shift-enter: new line   esc: cancel"),
+            (None, Mode::Ask) if c.about.is_some() => ("Ask Claude about this thread", theme::accent(), "enter ↵   shift-enter: new line   esc"),
             (Some(EditTarget::Suggestion(_)), _) => ("Edit", theme::green(), "enter: add to review   shift-enter: new line   esc: cancel"),
             (Some(EditTarget::Draft(_)), _) => ("Edit", theme::green(), "enter: save   shift-enter: new line   esc: cancel"),
+            (Some(EditTarget::Summary), _) => ("Review summary", theme::green(), "enter: save   shift-enter: new line   esc: cancel"),
             (None, Mode::Ask) => ("Ask Claude", theme::accent(), "enter ↵   shift-enter: new line   esc"),
             (None, Mode::Comment) => ("Comment", theme::green(), "enter ↵   shift-enter: new line   esc"),
         };
@@ -1729,10 +2461,17 @@ impl TourApp {
                 out.push(self.render_thread(ix, cx).into_any_element());
             }
         }
+        for ix in 0..self.discussion.threads.len() {
+            if self.thread_homes.get(ix) == Some(anchor) {
+                // On its own line the location is obvious; elsewhere, say it.
+                let located = !matches!(anchor, Anchor::Line { .. });
+                out.push(self.render_github_thread(ix, located, cx).into_any_element());
+            }
+        }
         if self
             .composer
             .as_ref()
-            .is_some_and(|c| c.thread.is_none() && c.edit.is_none() && &c.anchor == anchor)
+            .is_some_and(|c| c.thread.is_none() && c.edit.is_none() && c.reply.is_none() && &c.anchor == anchor)
         {
             out.push(self.render_composer().into_any_element());
         }
@@ -2188,6 +2927,46 @@ impl TourApp {
             return section;
         }
 
+        // The review's own comment, like the box above GitHub's submit button.
+        section = section.child(if self.editing(&EditTarget::Summary) {
+            self.render_composer()
+        } else if self.summary.is_empty() {
+            div().flex().child(
+                button("add-summary", "Add a summary comment")
+                    .debug_selector(|| "add-summary".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_editor(EditTarget::Summary, Anchor::Overview, "", window, cx);
+                        this.input.update(cx, |input, cx| {
+                            input.placeholder = "Overall comment for the review…".into();
+                            cx.notify();
+                        });
+                    })),
+            )
+        } else {
+            card(theme::green())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(pill("summary", theme::green()))
+                        .child(div().text_size(sz(11.5)).text_color(theme::muted()).child("posted as the review's comment"))
+                        .child(div().flex_1())
+                        .child(button("edit-summary", "Edit").debug_selector(|| "edit-summary".into()).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                let body = this.summary.clone();
+                                this.open_editor(EditTarget::Summary, Anchor::Overview, &body, window, cx)
+                            }),
+                        ))
+                        .child(button("remove-summary", "Remove").on_click(cx.listener(|this, _, _, cx| {
+                            this.summary.clear();
+                            this.submit = Submit::Idle;
+                            cx.notify();
+                        }))),
+                )
+                .child(md::render(&self.summary))
+        });
+
         let verdict_color = |v: Verdict| match v {
             Verdict::Comment => theme::accent(),
             Verdict::Approve => theme::green(),
@@ -2234,15 +3013,18 @@ impl TourApp {
         let verdict = if self.own { Verdict::Comment } else { self.verdict };
         let color = verdict_color(verdict);
         let target = format!("{}#{}", self.pr_ref.slug(), self.pr_ref.number);
-        let comments = match n {
-            0 => "no comments".to_string(),
-            1 => "1 comment".to_string(),
-            n => format!("{n} comments"),
+        let comments = match (n, self.summary.is_empty()) {
+            (0, true) => "no comments".to_string(),
+            (0, false) => "your summary".to_string(),
+            (1, true) => "1 comment".to_string(),
+            (n, true) => format!("{n} comments"),
+            (1, false) => "your summary and 1 comment".to_string(),
+            (n, false) => format!("your summary and {n} comments"),
         };
-        if n == 0 && verdict.needs_comments() {
+        if n == 0 && self.summary.is_empty() && verdict.needs_comments() {
             return section.child(div().text_size(sz(11.5)).text_color(theme::muted()).child(match verdict {
-                Verdict::RequestChanges => "Requesting changes needs at least one comment saying what to change.",
-                _ => "Add a comment to submit, or choose Approve to approve without comments.",
+                Verdict::RequestChanges => "Requesting changes needs a comment or a summary saying what to change.",
+                _ => "Add a comment or a summary to submit, or choose Approve to approve without either.",
             }));
         }
         section.child(match &self.submit {
@@ -2503,6 +3285,8 @@ impl TourApp {
             );
         }
 
+        page = page.children(self.render_conversation(cx));
+
         let mut uid = 10_000usize;
         let blocks = self.inline_blocks(&Anchor::Overview, &[], &mut uid, cx);
         page = page.child(
@@ -2620,6 +3404,7 @@ impl Render for TourApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hunk_bounds.borrow_mut().clear();
         let page = match self.current {
+            _ if self.show_explainer => self.render_explainer(cx),
             0 => self.render_overview(cx),
             n => self.render_stop(n - 1, cx),
         };
@@ -2680,7 +3465,7 @@ impl Render for TourApp {
                     .border_color(theme::border())
                     .text_size(sz(11.))
                     .text_color(theme::muted())
-                    .child("q  back to reviews    [ / ]  down / up the stack    j / k  next / previous stop    o  overview    a  ask    click a line to ask or comment    tab  ask ↔ comment    ⌘+ / ⌘−  zoom"),
+                    .child("q  back to reviews    [ / ]  down / up the stack    j / k  next / previous stop    o  overview    a  ask    e  product explainer    r  refresh comments    click a line to ask or comment    tab  ask ↔ comment    ⌘+ / ⌘−  zoom"),
             )
             // Last, so it covers everything else.
             .children(self.render_lightbox(cx))
@@ -3027,6 +3812,166 @@ diff --git a/src/b.rs b/src/b.rs
             assert!(matches!(app.submit, Submit::Confirm));
             assert_eq!(app.verdict.github(), "REQUEST_CHANGES");
             assert_eq!(app.drafts.len(), 1, "still nothing posted before the final confirmation");
+        });
+    }
+
+    #[gpui::test]
+    fn a_review_can_carry_a_summary_comment(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        // Nothing to post yet: a plain "comment" review needs something to say.
+        app.update(cx, |app, cx| app.submit_review(cx));
+        app.read_with(cx, |app, _| assert!(matches!(app.submit, Submit::Idle)));
+
+        click(cx, "add-summary");
+        cx.simulate_input("Looks good overall.");
+        cx.simulate_keystrokes("shift-enter");
+        cx.simulate_input("One question inline.");
+        cx.simulate_keystrokes("enter");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.summary, "Looks good overall.\nOne question inline.");
+            assert!(app.drafts.is_empty(), "the summary is not a line comment");
+            assert!(app.composer.is_none());
+        });
+
+        // It can be edited, and on its own it is enough to submit.
+        click(cx, "edit-summary");
+        cx.simulate_input(" Thanks!");
+        cx.simulate_keystrokes("enter");
+        app.read_with(cx, |app, _| assert_eq!(app.summary, "Looks good overall.\nOne question inline. Thanks!"));
+        click(cx, "submit");
+        app.read_with(cx, |app, _| assert!(matches!(app.submit, Submit::Confirm)));
+    }
+
+    #[gpui::test]
+    fn the_product_explainer_is_written_on_request(cx: &mut TestAppContext) {
+        let (app, cx) = open(cx);
+        // An earlier run of this test leaves its explainer in the test cache.
+        app.update(cx, |app, _| app.explain = Explain::None);
+        // `e` opens the page; nothing is asked of Claude until the button.
+        cx.simulate_keystrokes("e");
+        app.read_with(cx, |app, _| {
+            assert!(app.show_explainer);
+            assert!(matches!(app.explain, Explain::None));
+        });
+        assert!(cx.debug_bounds("explain").is_some());
+
+        // Claude's progress, then its answer.
+        app.update(cx, |app, cx| {
+            app.on_explain_event(Event::Activity("Reading the ticket".into()), cx);
+        });
+        app.read_with(cx, |app, _| assert!(matches!(&app.explain, Explain::Building(note) if note == "Reading the ticket")));
+        let answer = serde_json::to_value(crate::explain::tests::sample()).unwrap();
+        app.update(cx, |app, cx| {
+            app.on_explain_event(
+                Event::Done { text: String::new(), structured: Some(answer), session_id: "s".into() },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            let Explain::Ready(found, images) = &app.explain else { panic!("not ready") };
+            assert_eq!(found.sections.len(), 2);
+            assert!(found.sections[0].diagram.is_some());
+            assert_eq!(images.len(), 2);
+            // Cached for this commit and this diff.
+            let pr = app.pr.as_ref().unwrap();
+            assert_eq!(explain::load_cached(&app.pr_ref, &pr.head_ref_oid, &app.diff).as_ref(), Some(&**found));
+        });
+
+        // Moving to a stop leaves the explainer; `e` comes back to it.
+        cx.simulate_keystrokes("j");
+        app.read_with(cx, |app, _| assert!(!app.show_explainer && app.current == 1));
+        cx.simulate_keystrokes("e");
+        app.read_with(cx, |app, _| assert!(app.show_explainer));
+        cx.simulate_keystrokes("o");
+        app.read_with(cx, |app, _| assert!(!app.show_explainer && app.current == 0));
+
+        // An answer that is not the shape asked for says so.
+        app.update(cx, |app, cx| {
+            app.on_explain_event(Event::Done { text: "sorry".into(), structured: None, session_id: "s".into() }, cx);
+        });
+        app.read_with(cx, |app, _| assert!(matches!(app.explain, Explain::Failed(_))));
+    }
+
+    #[gpui::test]
+    fn github_threads_show_inline_and_can_be_answered(cx: &mut TestAppContext) {
+        use crate::discussion::{Comment, tests::thread};
+        let (app, cx) = open(cx);
+        let resolved = discussion::Thread { resolved: true, ..thread("T3", "src/b.rs", Some((Side::New, 1)), "Fixed now\nthanks") };
+        app.update(cx, |app, cx| {
+            let found = Discussion {
+                threads: vec![
+                    thread("T1", "src/a.rs", Some((Side::Old, 11)), "Why drop 2?"),
+                    // The code moved on: no line to hang it from.
+                    thread("T2", "src/b.rs", None, "This was wrong before"),
+                    resolved,
+                    thread("T4", "docs/gone.md", None, "File no longer in the PR"),
+                ],
+                conversation: vec![Comment {
+                    author: "rev".into(),
+                    body: "Needs tests".into(),
+                    at: 50,
+                    url: "https://github.com/acme/api/pull/7#r1".into(),
+                    verdict: Some("CHANGES_REQUESTED".into()),
+                    bot: false,
+                }],
+            };
+            app.set_discussion(Ok(found), cx);
+        });
+        // The fallback tour is one stop per file: a.rs then b.rs.
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.thread_homes, vec![
+                Anchor::Line { path: "src/a.rs".into(), side: Side::Old, line: 11 },
+                Anchor::Stop(1),
+                Anchor::Line { path: "src/b.rs".into(), side: Side::New, line: 1 },
+                Anchor::Overview,
+            ]);
+            assert_eq!((app.open_threads_in(0), app.open_threads_in(1)), (1, 1), "the resolved one is not counted");
+            assert_eq!(app.discussion.unresolved(), 3);
+        });
+
+        // On the stop, the thread sits under its line; reply posts to GitHub.
+        cx.simulate_keystrokes("j");
+        click(cx, "reply-0");
+        cx.simulate_input("It was dead code");
+        cx.simulate_keystrokes("tab"); // no switching a reply into a question
+        cx.simulate_keystrokes("enter");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.outbox, vec![Outgoing::Reply { thread: "T1".into(), body: "It was dead code".into() }]);
+            assert!(app.composer.is_none() && app.drafts.is_empty(), "a reply is not a pending review comment");
+        });
+        click(cx, "resolve-0");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.outbox[1], Outgoing::Resolve { thread: "T1".into(), resolved: true });
+        });
+
+        // Asking Claude from a thread carries the thread along.
+        click(cx, "ask-thread-0");
+        app.read_with(cx, |app, _| {
+            let c = app.composer.as_ref().unwrap();
+            assert_eq!(c.about.as_deref(), Some("T1"));
+            assert!(c.reply.is_none());
+        });
+        cx.simulate_keystrokes("escape");
+
+        // A resolved thread is folded until asked for, then offers Unresolve.
+        cx.simulate_keystrokes("j");
+        assert!(cx.debug_bounds("unfold-2").is_some());
+        click(cx, "unfold-2");
+        click(cx, "resolve-2");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.outbox[2], Outgoing::Resolve { thread: "T3".into(), resolved: false });
+        });
+
+        // A new tour re-homes threads; a failed refresh keeps what we had.
+        app.update(cx, |app, cx| {
+            app.on_tour_event(real_tour(), cx);
+            app.set_discussion(Err(anyhow::anyhow!("offline")), cx);
+        });
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.thread_homes[1], Anchor::Stop(0), "b.rs is the first stop of the real tour");
+            assert_eq!(app.discussion.threads.len(), 4);
+            assert_eq!(app.discussion_error.as_deref(), Some("offline"));
         });
     }
 

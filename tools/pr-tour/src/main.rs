@@ -5,7 +5,10 @@
 mod app;
 mod board;
 mod claude;
+mod diagram;
 mod diff;
+mod discussion;
+mod explain;
 mod gate;
 mod github;
 mod highlight;
@@ -48,6 +51,9 @@ OPTIONS:
                       waiting on you
     --list            Print the review board as text (no window)
     --print           Build the tour without a window and print it as JSON
+    --explain         Write the product explainer without a window: prints it as
+                      JSON and lists the rendered diagrams (experimental)
+    --threads         Print the PR's review threads and conversation (no window)
     --media           Download the PR description's screenshots and videos and
                       list them (no window)
     --stack-check     Check requirements across the PR's whole stack and print
@@ -68,6 +74,8 @@ enum Headless {
     List,
     Print,
     Media,
+    Threads,
+    Explain,
     StackCheck,
     Ask(String),
 }
@@ -111,6 +119,8 @@ fn parse_args() -> Result<Cli, String> {
             "--print" => headless = Headless::Print,
             "--stack-check" => headless = Headless::StackCheck,
             "--media" => headless = Headless::Media,
+            "--threads" => headless = Headless::Threads,
+            "--explain" => headless = Headless::Explain,
             "--ask" => headless = Headless::Ask(args.next().ok_or("--ask needs a question")?),
             other if other.starts_with('-') => return Err(format!("unknown option {other}\n\n{USAGE}")),
             other => pr = Some(github::PrRef::parse(other).map_err(|e| format!("{e:#}"))?),
@@ -219,7 +229,7 @@ fn print_tour(args: app::Args) -> anyhow::Result<()> {
             &diff,
             has_checkout,
             stack_text.as_deref(),
-        ),
+        ) + &discussion::fetch(&args.pr).map(|d| d.prompt_section()).unwrap_or_default(),
         cwd: cwd.clone(),
         model: args.model.clone(),
         session: claude::Session::New,
@@ -259,6 +269,56 @@ fn print_tour(args: app::Args) -> anyhow::Result<()> {
         },
     );
     println!("{}", serde_json::to_string_pretty(&built)?);
+    Ok(())
+}
+
+/// `--explain`: write (and cache) the product explainer headlessly.
+fn explain_pr(args: app::Args) -> anyhow::Result<()> {
+    let (pr, diff_text) = github::fetch_pr(&args.pr)?;
+    let diff = diff::parse(&diff_text);
+    let (cwd, has_checkout) = app::working_dir(&args.pr, args.repo.clone());
+    let found = match explain::load_cached(&args.pr, &pr.head_ref_oid, &diff).filter(|_| !args.refresh) {
+        Some(found) => found,
+        None => {
+            // Build on the tour's session when there is one.
+            let tour = tour::load_cached(&args.pr, &pr.head_ref_oid, &diff);
+            let session = tour.as_ref().map(|t| t.session_id.clone()).filter(|s| !s.is_empty());
+            let cwd = tour.and_then(|t| t.cwd).filter(|dir| dir.is_dir()).unwrap_or(cwd);
+            eprintln!(
+                "{}; running Claude in {}",
+                if session.is_some() { "continuing from the tour's session" } else { "no tour session; starting from the diff" },
+                cwd.display()
+            );
+            let request = explain::request(&args.pr, &pr, &diff, cwd, has_checkout, session, args.model.clone());
+            let (tx, rx) = smol::channel::unbounded();
+            let (structured, text) = smol::block_on(async {
+                let run = smol::spawn(claude::run(request, tx));
+                let mut done = None;
+                while let Ok(event) = rx.recv().await {
+                    match event {
+                        claude::Event::Activity(note) => eprintln!("  {note}"),
+                        claude::Event::Done { text, structured, .. } => done = Some((structured, text)),
+                        claude::Event::Failed(err) => anyhow::bail!(err),
+                        _ => {}
+                    }
+                }
+                run.await;
+                done.ok_or_else(|| anyhow::anyhow!("claude finished without a result"))
+            })?;
+            let found = explain::finish(structured, &text)?;
+            explain::save_cached(&args.pr, &pr.head_ref_oid, &diff, &found);
+            found
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&found)?);
+    for section in &found.sections {
+        if let Some(diagram) = &section.diagram {
+            match diagram::render(diagram, &explain::diagram_dir()) {
+                Some(png) => eprintln!("diagram \"{}\": {}", diagram.title, png.display()),
+                None => eprintln!("diagram \"{}\": could not be drawn", diagram.title),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -331,6 +391,18 @@ fn main() {
                 );
             }
         })),
+        Headless::Threads => Some(cli.tour_args().map_err(anyhow::Error::msg).and_then(|args| {
+            let found = discussion::fetch(&args.pr)?;
+            println!(
+                "{} review threads ({} unresolved), {} conversation comments",
+                found.threads.len(),
+                found.unresolved(),
+                found.conversation.len()
+            );
+            print!("{}", found.prompt_section());
+            Ok(())
+        })),
+        Headless::Explain => Some(cli.tour_args().map_err(anyhow::Error::msg).and_then(explain_pr)),
         Headless::StackCheck => Some(cli.tour_args().map_err(anyhow::Error::msg).and_then(stack_check)),
         Headless::Ask(question) => {
             Some(cli.tour_args().map_err(anyhow::Error::msg).and_then(|args| ask(args, question)))

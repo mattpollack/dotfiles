@@ -173,6 +173,33 @@ moved and snoozed) lives in `~/.local/state/pr-tour/board.json`.
 - **The current file stays in view.** Once a hunk's own header scrolls off the
   top, a bar pinned to the top of the diff names the file (and hunk) you are
   reading, until that hunk ends.
+- **Product explainer (experimental).** `e`, or "Product explainer" in the
+  sidebar, opens a product-level page for the PR: a headline, a before/after
+  table per person or screen affected, sections on how the area works today
+  and what changes and why, steps to try it by hand, and open product
+  questions. Sections can carry diagrams (user flows, how parts talk to each
+  other) with what the PR adds, changes or removes coloured in. Claude writes
+  it only when you press "Write the explainer", continuing from the tour's
+  session, and it is cached per commit. Diagrams are described by Claude as
+  nodes and edges, laid out and drawn by pr-tour as SVG, and rasterised with
+  macOS Quick Look, so nothing extra needs installing. Click one to open it
+  full size.
+- **A summary comment on the review.** "Add a summary comment" in the review
+  box writes the review's own comment, as in the box above GitHub's submit
+  button. It is posted with the verdict, and on its own is enough to submit.
+- **The PR's discussion, inline.** Review threads from GitHub are shown under
+  the line they are on, with every reply. A thread whose code has since
+  changed is listed under the first stop that touches its file (or on the
+  overview), tagged "outdated". Resolved threads are folded to one line.
+  On each thread: **Reply** (posts to GitHub as soon as you press enter; it is
+  not held with your pending review), **Resolve** / **Unresolve**, **Ask
+  Claude** (the thread is passed along with your question) and a link to it
+  on GitHub. The overview lists the PR-level conversation and review
+  summaries, with bot comments reduced to a line. `r` re-reads the
+  discussion; it is also re-read after you reply, resolve or post a review.
+  Claude is given the human discussion when it builds a tour, so it does not
+  suggest what a reviewer already said. Board cards show how many threads are
+  still open.
 - **Expand a hunk into its file.** Each hunk has "Show more lines" bars above
   and below it; a click shows 20 more lines of the file as of the PR's head
   commit, up to the start or end of the file or the next hunk. The file comes
@@ -193,6 +220,8 @@ moved and snoozed) lives in `~/.local/state/pr-tour/board.json`.
 | `q` / `esc` | back to the review board |
 | `[` / `]` | open the PR below / above in the stack |
 | `a` | ask about the current stop |
+| `e` | product explainer (experimental) |
+| `r` | re-read the PR's threads and comments from GitHub |
 | click a line | ask or comment on that line |
 | click `↑ Show more` / `↓ Show more` | expand the hunk 20 lines up / down |
 | `tab` | in the composer: switch between asking Claude and writing a comment |
@@ -248,6 +277,8 @@ read files as of the PR. Without a checkout it works from the diff alone.
 --list            Print the review board as text (no window)
 --no-ai           Skip Claude; show the diff in file order
 --print           Build the tour without a window and print it as JSON
+--explain         Write the product explainer and print it as JSON (no window)
+--threads         Print the PR's review threads and conversation (no window)
 --media           Download and list the PR description's screenshots and videos
 --stack-check     Check requirements across the PR's whole stack; print the report
 --ask <question>  Ask one question against the cached tour session (no window)

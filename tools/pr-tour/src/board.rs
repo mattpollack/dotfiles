@@ -954,6 +954,10 @@ impl Board {
                     }))
                     .when(card.mine, |d| d.child(pill("yours", theme::violet())))
                     .when(card.draft, |d| d.child(pill("draft", theme::muted())))
+                    .when(card.open_threads > 0, |d| {
+                        let n = card.open_threads;
+                        d.child(pill(format!("{n} open thread{}", if n == 1 { "" } else { "s" }), theme::aqua()))
+                    })
                     .children(verdict.map(|(label, color)| pill(label, color)))
                     .children(ci.map(|(label, color)| pill(label, color)))
                     .children(match (self.prep.get(&key), self.toured.get(&key).copied().unwrap_or(false)) {
