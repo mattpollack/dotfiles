@@ -58,6 +58,7 @@ return {
     submit_label = "Open",                -- shown in the footer
     on_change = function(state, text) state.query = text end,
     on_submit = function(state, text, selected, item) return false end,
+    on_arrow = function(state, way) end,  -- "left" or "right", pressed with nothing typed
     context = function(state) return "what you should know about the screen" end,
   },
 }
@@ -74,6 +75,9 @@ The text input always exists and its default is to prompt you. `on_submit` can r
 - `return true`: handled, nothing is sent.
 - `return "text"`: send this prompt instead.
 - anything else: send what was typed.
+
+`on_arrow` suits moving between pages. It works in AI mode too, but not while a reply covers the
+view. Up and down always belong to the list.
 
 `selected` is the highlighted list item's `id`, or nil, and `item` is all of it. With no
 `on_submit` and no text, enter runs the item's first action. When nothing matches, return false so

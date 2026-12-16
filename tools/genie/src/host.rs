@@ -682,7 +682,7 @@ impl Extension {
             state,
             shared,
         };
-        for key in ["on_change", "on_submit", "context"] {
+        for key in ["on_change", "on_submit", "on_arrow", "context"] {
             ext.input::<Function>(key)?;
         }
         for key in ["placeholder", "submit_label", "label", "icon", "color"] {
@@ -938,6 +938,17 @@ impl Extension {
     pub fn changed(&self, text: &str) -> Result<(), String> {
         match self.input::<Function>("on_change")? {
             Some(f) => self.enter(true, || f.call((&self.state, text))),
+            None => Ok(()),
+        }
+    }
+
+    /// Left or right was pressed with nothing typed.
+    pub fn turned(&self, by: isize) -> Result<(), String> {
+        match self.input::<Function>("on_arrow")? {
+            Some(f) => {
+                let way = if by < 0 { "left" } else { "right" };
+                self.enter(true, || f.call((&self.state, way)))
+            }
             None => Ok(()),
         }
     }

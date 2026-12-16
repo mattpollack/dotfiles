@@ -61,6 +61,8 @@ pub fn bind_keys(cx: &mut App) {
 const BLINK: Duration = Duration::from_millis(530);
 
 pub enum InputEvent {
+    /// Left (-1) or right (1) with no text for the cursor to move through.
+    Turn(isize),
     Changed(String),
     Submit(String),
     /// Straight to Claude, whatever extension is active.
@@ -215,6 +217,9 @@ impl TextInput {
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            return cx.emit(InputEvent::Turn(-1));
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.previous_boundary(self.cursor_offset()), cx);
         } else {
@@ -223,6 +228,9 @@ impl TextInput {
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            return cx.emit(InputEvent::Turn(1));
+        }
         if self.selected_range.is_empty() {
             self.move_to(self.next_boundary(self.selected_range.end), cx);
         } else {

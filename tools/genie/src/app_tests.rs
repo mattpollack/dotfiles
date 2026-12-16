@@ -1011,3 +1011,21 @@ fn text_keeps_its_width_beside_other_things(cx: &mut TestAppContext) {
     let (width, _, right) = at("after".into());
     assert!(width > 20. && right <= 1100., "{width} {right}");
 }
+
+#[gpui::test]
+fn side_arrows_reach_the_extension_only_when_nothing_is_typed(cx: &mut TestAppContext) {
+    let (genie, cx) = open(
+        "return { state = { at = '' }, view = function(s) return ui.text(s.at) end,
+           input = { on_arrow = function(s, way) s.at ..= way .. ' ' end,
+             on_submit = function(s, text) return s.at .. text end } }",
+        cx,
+    );
+    cx.simulate_keystrokes("right right left");
+    cx.simulate_input("ac");
+    cx.simulate_keystrokes("left");
+    cx.simulate_input("b");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(prompts(&genie, cx), ["right right left abc"]);
+    cx.simulate_keystrokes("right");
+    assert!(genie.read_with(cx, |g, _| g.fault.is_none()));
+}

@@ -217,6 +217,7 @@ impl Genie {
             InputEvent::Submit(text) => this.submit(text.clone(), window, cx),
             InputEvent::ForceSubmit(text) => this.ask(text.clone(), cx),
             InputEvent::Nav(by) => this.navigate(*by, cx),
+            InputEvent::Turn(by) => this.turn(*by, cx),
             InputEvent::ToggleMode => this.toggle_mode(cx),
             InputEvent::Cancel => this.back(cx),
         })
@@ -1037,6 +1038,14 @@ impl Genie {
             self.selected = self.selected.saturating_add_signed(by).min(len - 1);
             self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Center);
             self.sync_preview(cx);
+            cx.notify();
+        }
+    }
+
+    /// Left and right go to the open extension, in either mode, while its view is showing.
+    fn turn(&mut self, by: isize, cx: &mut Context<Self>) {
+        if self.active.is_some() && !self.reply && self.platform.menu.is_none() {
+            self.with_active(cx, |e| e.turned(by));
             cx.notify();
         }
     }
