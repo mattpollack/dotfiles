@@ -123,6 +123,22 @@ pub fn screen() -> Screen {
     found
 }
 
+/// Where the window is, if it can be seen.
+pub fn frame() -> Option<Rect> {
+    let mut found = None;
+    with_panel(|panel, _| unsafe {
+        let visible: bool = msg_send![panel, isVisible];
+        let frame: NSRect = msg_send![panel, frame];
+        found = visible.then_some(Rect {
+            x: frame.origin.x as f32,
+            y: frame.origin.y as f32,
+            width: frame.size.width as f32,
+            height: frame.size.height as f32,
+        });
+    });
+    found
+}
+
 /// Move and resize the window in one step.
 pub fn place(to: Rect, window: &mut Window, cx: &App) {
     if PANEL.get().is_null() {

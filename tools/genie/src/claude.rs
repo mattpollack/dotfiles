@@ -50,10 +50,10 @@ sentence when the answer is one fact, a yes or no, an explanation, or a request 
 - Say the conclusion in a sentence first, then draw. Do not repeat the drawing in text.
 - One drawing, as small as answers the question: usually one chart or table, with a few stats.
 - A handful of numbers is a table or stats, not a chart. Give things with a web page their `url`.
-- Think about whether it suits the window, which is 760 wide and 480 tall with about 680 by 300 for
+- Think about whether it suits the window, which is 1100 wide and 480 tall with about 1020 by 300 for
   the drawing. The window widens by itself for a table. For anything else that would be cramped,
   such as a chart with many labels or cards side by side, or that is worth seeing without
-  scrolling, return a layout second: `return ui.column { ... }, { width = 1000, height = "fit" }`.
+  scrolling, return a layout second: `return ui.column { ... }, { width = 1300, height = "fit" }`.
 - At most two `ask` buttons, only for an obvious next question.
 - Copy text from elsewhere as plain strings, escaping quotes.
 - No `genie.*`, `on_click` or `on_select` in a drawing. For something that must update, be

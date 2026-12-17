@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+alacritty_terminal = "0.26"
 anyhow = "1.0.105"
 global-hotkey = "0.11.0"
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

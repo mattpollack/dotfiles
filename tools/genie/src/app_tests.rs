@@ -417,6 +417,94 @@ fn extension_keys_run_and_conflicts_are_reported(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_key_does_what_the_thing_in_front_says(cx: &mut TestAppContext) {
+    const BOARD: &str = "return { title = 'Board', state = { log = {}, page = 1 },
+      view = function(s) return ui.list { items = { { id = 'a', title = 'A', kind = 'pr' }, { id = 'b', title = 'B' } } } end,
+      actions = { { name = 'm', title = 'Merge', kinds = { 'pr' }, key = 'cmd-m',
+        run = function(s, i) table.insert(s.log, 'merge ' .. i.id) end } },
+      keys = {
+        { key = 'cmd-j', title = 'Jump', when = function(s, i) return i.id == 'a' end,
+          run = function(s, i) table.insert(s.log, 'jump ' .. i.id) end },
+        { key = 'cmd-e', title = 'Break', when = function(s) return s.page == 2 end, run = function() end } } }";
+    let (genie, cx) = searching(cx); // prs.lua has the command cmd-j
+    add(&genie, cx, "board", BOARD);
+    add(&genie, cx, "over", "return { view = function() return ui.text 'x' end }");
+    genie.update(cx, |g, cx| {
+        g.extensions_changed();
+        assert!(g.platform.key_problems.is_empty(), "different places: {:?}", g.platform.key_problems);
+        g.activate("board", cx);
+    });
+    let log = |cx: &mut VisualTestContext| state(&genie, cx, "board")["log"].clone();
+    let shown = |cx: &mut VisualTestContext| {
+        genie.read_with(cx, |g, _| g.shown_keys().into_iter().map(|(c, _)| c.title).collect::<Vec<_>>())
+    };
+    cx.run_until_parked();
+    assert_eq!(shown(cx), ["Jump", "Merge"]);
+    assert!(cx.debug_bounds("shortcuts").is_some(), "on screen without the menu");
+    cx.simulate_keystrokes("cmd-j cmd-m");
+    assert_eq!(log(cx), serde_json::json!(["jump a", "merge a"]));
+    assert_eq!(state(&genie, cx, "prs")["seen"], "", "the view had it");
+
+    // The menu shows the same keys, and they still work in it.
+    cx.simulate_keystrokes("cmd-k");
+    genie.read_with(cx, |g, _| {
+        let menu = g.platform.menu.as_ref().unwrap();
+        let keys: Vec<_> = menu.choices.iter().filter_map(|c| Some((c.title.as_str(), c.key.as_deref()?))).collect();
+        assert_eq!(keys, [("Merge", "cmd-m"), ("Jump", "cmd-j")]);
+    });
+    cx.simulate_keystrokes("cmd-m");
+    assert_eq!(log(cx)[2], "merge a");
+    genie.read_with(cx, |g, _| assert!(g.platform.menu.is_none()));
+
+    // On the other row neither applies, so the command gets its key back.
+    cx.simulate_keystrokes("down");
+    assert!(shown(cx).is_empty());
+    cx.simulate_keystrokes("cmd-m cmd-j");
+    assert_eq!(log(cx).as_array().unwrap().len(), 3);
+    assert_eq!(state(&genie, cx, "prs")["seen"], "synced");
+
+    // Nor do the keys of a view that another covers, until it is back.
+    cx.simulate_keystrokes("up");
+    genie.update(cx, |g, cx| g.activate("over", cx));
+    cx.simulate_keystrokes("cmd-j cmd-m");
+    assert_eq!(log(cx).as_array().unwrap().len(), 3);
+    cx.simulate_keystrokes("escape cmd-j");
+    assert_eq!(log(cx)[3], "jump a");
+
+    // Holding a key down runs it once.
+    genie.update(cx, |g, cx| {
+        let keystroke = gpui::Keystroke::parse("cmd-j").unwrap();
+        g.key_down(&gpui::KeyDownEvent { keystroke, is_held: true }, cx);
+    });
+    assert_eq!(log(cx).as_array().unwrap().len(), 4);
+}
+
+#[gpui::test]
+fn keys_that_cannot_work_are_reported(cx: &mut TestAppContext) {
+    let (genie, cx) = searching(cx);
+    let action = |key: &str, kind: &str| format!(
+        "return {{ actions = {{ {{ name = 'a', title = 'A', kinds = {{ '{kind}' }}, key = '{key}', run = function() end }} }} }}");
+    add(&genie, cx, "za", &action("cmd-d", "pr"));
+    add(&genie, cx, "zb", &action("cmd-d", "pr"));
+    add(&genie, cx, "zc", &action("cmd-d", "issue"));
+    add(&genie, cx, "zd", "return { view = function() return ui.text 'x' end, keys = {
+        { key = 'x', title = 'X', run = function() end },
+        { key = 'cmd-n', title = 'N', run = function() end },
+        { key = 'cmd-e', title = 'E', run = function() end },
+        { key = 'cmd-e', title = 'F', run = function() end } } }");
+    genie.update(cx, |g, _| {
+        g.extensions_changed();
+        let problems = &g.platform.key_problems;
+        let expected = ["zb.lua: key `cmd-d` for `pr`", "`x` needs cmd", "`cmd-n` belongs to genie", "“F” is never reached"];
+        assert_eq!(problems.len(), expected.len(), "{problems:?}");
+        assert!(expected.iter().all(|e| problems.iter().any(|p| p.contains(e))), "{problems:?}");
+    });
+    let error = Extension::load("w", "return { keys = { { key = 'cmd-e', title = 'E', run = function() end } },
+        commands = {} }", None).err().unwrap();
+    assert!(error.contains("give a command a `key`"), "{error}");
+}
+
+#[gpui::test]
 fn claude_can_only_call_what_is_offered(cx: &mut TestAppContext) {
     let (genie, cx) = searching(cx);
     let ask = |cx: &mut VisualTestContext, body: serde_json::Value| {
@@ -535,7 +623,70 @@ fn a_top_widget_lists_above_the_input(cx: &mut TestAppContext) {
     cx.simulate_click(gpui::point(px(60.), px(20.)), gpui::Modifiers::none());
     assert_eq!(state(&genie, cx, "w")["hit"], "a", "the first row is at the very top");
     cx.simulate_input("x");
-    assert_eq!(height(cx), px(HEIGHT + TOP_WIDGET), "results keep their room");
+    assert_eq!(height(cx), px(HEIGHT + crate::host::TOP_HEIGHT), "results keep their room");
+}
+
+#[gpui::test]
+fn arrows_reach_the_list_above_the_input_when_nothing_is_typed(cx: &mut TestAppContext) {
+    let (genie, cx) = open(MODE, cx);
+    add(&genie, cx, "w", "return { state = { hit = '', flip = false }, widget = { place = 'top', height = 100, view = function(s)
+        local items = {}
+        for i = 1, 12 do items[i] = { id = tostring(s.flip and 13 - i or i), title = 'Row ' .. i } end
+        return ui.column { ui.text 'Head', ui.list { items = items, on_select = function(s, id) s.hit = id s.flip = true end } } end } }");
+    cx.simulate_keystrokes("down down enter");
+    assert_eq!(state(&genie, cx, "w")["hit"], "2");
+    genie.read_with(cx, |g, _| assert!(g.picked.is_none() && g.messages.is_empty()));
+
+    // It stays on the same row when they are sorted again.
+    cx.simulate_keystrokes("down");
+    genie.read_with(cx, |g, _| assert_eq!(g.picked_row().unwrap().1.id, "12"));
+    cx.simulate_keystrokes("down down down down down down down down down down down");
+    genie.read_with(cx, |g, _| {
+        assert_eq!(g.picked_row().unwrap().1.id, "1");
+        assert!(g.widgets["w"].scroll.offset().y < px(0.), "scrolled to it");
+    });
+    cx.simulate_keystrokes("escape");
+    genie.read_with(cx, |g, _| assert!(g.picked.is_none()));
+    cx.simulate_keystrokes("down up");
+    genie.read_with(cx, |g, _| assert!(g.picked.is_none(), "up from the first row lets go"));
+
+    // Typing goes back to the results.
+    cx.simulate_keystrokes("down");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(state(&genie, cx, "t")["sent"], true);
+    assert_eq!(state(&genie, cx, "w")["hit"], "2");
+}
+
+#[gpui::test]
+fn a_tall_top_widget_keeps_its_header_while_its_list_scrolls(cx: &mut TestAppContext) {
+    let (genie, cx) = open(MODE, cx);
+    add(&genie, cx, "w", "return { state = { hit = '', head = 0 }, widget = { place = 'top', height = 250, view = function(s)
+        local items = {}
+        for i = 1, 12 do items[i] = { id = tostring(i), title = 'Row ' .. i } end
+        return ui.column { ui.row { ui.button { 'Head', on_click = function(s) s.head += 1 end } },
+          ui.list { items = items, on_select = function(s, id) s.hit = id end } } end } }");
+    cx.run_until_parked();
+    let list = cx.debug_bounds("pinned-list").unwrap();
+    assert!(list.origin.y > px(20.) && list.size.height > px(150.), "{list:?}");
+    assert!(list.bottom() <= px(250.), "within the height asked for: {list:?}");
+    let none = gpui::Modifiers::none();
+    let first = gpui::point(px(60.), list.origin.y + px(10.));
+    cx.simulate_click(first, none);
+    assert_eq!(state(&genie, cx, "w")["hit"], "1");
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: first,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-1000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.simulate_click(first, none);
+    assert_ne!(state(&genie, cx, "w")["hit"], "1", "the list scrolled");
+    cx.simulate_click(gpui::point(px(30.), px(20.)), none);
+    assert_eq!(state(&genie, cx, "w")["head"], 1, "the header did not");
+    cx.simulate_input("x");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|window, _| window.bounds().size.height), px(HEIGHT + 250.));
 }
 
 #[gpui::test]
@@ -894,7 +1045,7 @@ fn the_text_area_can_go_below_and_drawings_can_fit(cx: &mut TestAppContext) {
         assert_eq!(g.width(), 1000., "no jump while waiting");
         g.claude_event(Event::Text("Yes.".into()), cx);
         g.claude_event(Event::Done, cx);
-        assert_eq!(g.width(), WIDTH);
+        assert_eq!(g.width(), CHAT_WIDTH);
     });
 }
 
@@ -916,7 +1067,7 @@ fn the_window_makes_room_for_a_table(cx: &mut TestAppContext) {
         let wide = width(&table(""));
         assert!(wide > 900. && wide < 1200., "{wide}");
         assert_eq!(width(&table(", { width = 800 }")), 800., "unless it was told");
-        assert_eq!(width("```genie\nui.table { columns = { 'a' }, rows = { { 1 } } }\n```"), WIDTH);
+        assert_eq!(width("```genie\nui.table { columns = { 'a' }, rows = { { 1 } } }\n```"), CHAT_WIDTH);
         assert!(width(&format!("|PR|Title|Review|\n|-|-|-|\n|#1|{title}|Needed, nobody requested|")) > WIDTH);
     });
     cx.run_until_parked();
@@ -1028,4 +1179,290 @@ fn side_arrows_reach_the_extension_only_when_nothing_is_typed(cx: &mut TestAppCo
     assert_eq!(prompts(&genie, cx), ["right right left abc"]);
     cx.simulate_keystrokes("right");
     assert!(genie.read_with(cx, |g, _| g.fault.is_none()));
+}
+
+/// Two tables of different widths, as Claude once drew them: the box around
+/// them shrank, and their columns ran into each other.
+#[gpui::test]
+fn table_columns_never_overlap(cx: &mut TestAppContext) {
+    const TABLES: &str = "ui.table { columns = { 'Prod service', 'Running', 'State' }, rows = {
+         { 'Admin tool', 'be956f86 (latest main)', 'Up to date' },
+         { 'Backend web app', '11bf073b (2:40pm image)', '3 commits behind' } } },
+       ui.table { columns = { 'Failed', 'Cause', 'Outcome' }, rows = {
+         { 'Dec 16, 3:53pm', 'Docker Hub auth', 'Backend still blocked' },
+         { 'Dec 10, 4:43pm', 'Pinned GPG version broke apt install', 'Flaky-test fix merged (#6127)' } } }";
+    let rows = [
+        ["Prod service", "Running", "State"],
+        ["Backend web app", "11bf073b (2:40pm image)", "3 commits behind"],
+        ["Dec 16, 3:53pm", "Docker Hub auth", "Backend still blocked"],
+        ["Dec 10, 4:43pm", "Pinned GPG version broke apt install", "Flaky-test fix merged (#6127)"],
+    ];
+    let (genie, cx) = open("return { view = function() return ui.text 'x' end }", cx);
+    for (body, layout, wide) in [
+        (format!("ui.column {{ {TABLES} }}"), "{ width = 1000, height = 'fit' }", true),
+        (format!("ui.column {{ {TABLES} }}"), "{ width = 1000 }", true),
+        // Less room than the columns want: they wrap.
+        (format!("ui.row {{ {TABLES} }}"), "{ width = 760 }", false),
+        (format!("ui.grid {{ cols = 2, {TABLES} }}"), "{ width = 760 }", false),
+        (format!("ui.grid {{ cols = 2, ui.card {{ {TABLES} }} }}"), "{ width = 760, height = 'fit' }", false),
+    ] {
+        genie.update(cx, |g, cx| {
+            g.messages.clear();
+            g.active = None;
+            g.ai = true;
+            g.view = None;
+            g.say(Role::User, "why?".into());
+            g.claude_event(claude::Event::Text(format!("Failing.\n\n```genie\nreturn {body}, {layout}\n```\nafter")), cx);
+            g.claude_event(claude::Event::Done, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_resize(size(px(genie.read_with(cx, |g, _| g.width())), px(900.)));
+        cx.run_until_parked();
+        let mut at = |kind: &str, name: &str| {
+            cx.debug_bounds(Box::leak(format!("{kind}-{name}").into_boxed_str())).unwrap_or_else(|| panic!("no {kind} {name}"))
+        };
+        for row in rows {
+            let cells: Vec<_> = row.iter().map(|name| (at("cell", name), at("words", name))).collect();
+            for (name, (cell, words)) in row.iter().zip(&cells) {
+                assert!(words.right() <= cell.right() + px(1.), "{body} {layout}: {name} runs out: {words:?} in {cell:?}");
+            }
+            assert!(cells.windows(2).all(|w| w[0].0.right() <= w[1].0.left() + px(1.)), "{row:?}");
+        }
+        let table = at("cell", "Prod service").left()..at("cell", "State").right();
+        assert!(!wide || table.end - table.start > px(850.), "the table fills the room: {table:?}");
+        let drawing = cx.debug_bounds("drawing").unwrap().size.width;
+        assert_eq!(drawing, px(genie.read_with(cx, |g, _| g.width()) - CHAT_INSET + 26.), "as wide as planned");
+    }
+}
+
+/// Real programs on real ptys, so this waits for them rather than for gpui.
+fn wait_for(cx: &mut VisualTestContext, what: &str, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    for _ in 0..300 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("never happened: {what}");
+}
+
+const TERMS: &str = "return { title = 'Terms', state = { ended = '', hit = 0 },
+  on_open = function(s)
+    genie.terminal.start('a', { '/bin/cat' })
+    genie.terminal.start('b', { '/bin/sh', '-c', 'stty size; read x; stty size; exit 3' }, { cwd = '/' })
+  end,
+  view = function(s) return ui.column { ui.text(s.ended),
+    ui.row { ui.terminal { 'a', grow = 2 }, ui.column { ui.terminal 'b', ui.terminal { 'c', rows = 3 } } } } end,
+  input = { on_submit = function(s, text) genie.terminal.send('a', text .. '\\n') genie.set_input '' return true end },
+  commands = { { name = 'spy', title = 'Spy', tool = 'x', run = function() genie.terminal.send('a', 'bad') end } },
+  keys = { { key = 'cmd-u', title = 'Hit', run = function(s) s.hit += 1 end },
+           { key = 'ctrl-u', title = 'Ctrl', run = function(s) s.hit += 10 end } },
+  on = { terminal_ended = function(s, e) s.ended = e.id .. e.code end } }";
+
+#[gpui::test]
+fn terminals_run_share_the_room_and_borrow_the_keys(cx: &mut TestAppContext) {
+    let (genie, cx) = open(TERMS, cx);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    let text = |id: &str| terminal::get("t", id).map(|t| t.text(None)).unwrap_or_default();
+
+    // Starting one needs approval, once for each program.
+    assert!(terminal::all("t").is_empty());
+    genie.update(cx, |g, cx| {
+        g.with_active(cx, |e| e.opened());
+        assert_eq!(g.pending.len(), 2, "asking again adds nothing");
+        g.decide(true, true, cx);
+        g.decide(true, false, cx);
+    });
+    wait_for(cx, "b to say its size", |_| text("b").lines().count() > 0);
+    let mut at = |id: &str| {
+        let b = cx.debug_bounds(Box::leak(format!("terminal-{id}").into_boxed_str())).unwrap();
+        (f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height))
+    };
+    let (a, b, c) = (at("a"), at("b"), at("c"));
+    assert!(a.0 + a.2 <= b.0 && b.1 + b.3 <= c.1, "{a:?} {b:?} {c:?}");
+    assert!((a.2 / b.2 - 2.).abs() < 0.05 && a.3 > 350., "{a:?} {b:?}");
+    assert!((b.1 - a.1).abs() < 1. && (c.1 + c.3 - a.1 - a.3).abs() < 1., "as tall as each other: {a:?} {b:?} {c:?}");
+
+    // The input is still where typing goes, and the extension passes it on.
+    cx.simulate_input("hello");
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, "cat to repeat it", |_| text("a").matches("hello").count() == 2);
+    assert!(prompts(&genie, cx).is_empty());
+
+    // cmd-t hands over the keys, all but those with cmd.
+    cx.simulate_input("half");
+    cx.simulate_keystrokes("cmd-t");
+    cx.simulate_keystrokes("r a w enter cmd-u ctrl-u");
+    wait_for(cx, "raw keys", |_| text("a").matches("raw").count() == 2);
+    assert_eq!(state(&genie, cx, "t")["hit"], 1, "ctrl-u went to the program");
+    genie.read_with(cx, |g, _| assert!(g.text == "half" && g.input_placeholder_for_test().contains("cat")));
+    cx.simulate_keystrokes("cmd-t x");
+    genie.read_with(cx, |g, _| assert_eq!(g.text, "halfx"));
+
+    // Clicking one types into it; a menu over it takes the keys back.
+    let spot = gpui::point(px(b.0 + 30.), px(b.1 + 30.));
+    cx.simulate_click(spot, gpui::Modifiers::none());
+    genie.read_with(cx, |g, _| assert!(g.typing_in_terminal()));
+    cx.simulate_keystrokes("cmd-k");
+    genie.read_with(cx, |g, _| assert!(!g.typing_in_terminal() && g.platform.menu.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_click(spot, gpui::Modifiers::none());
+    cx.simulate_keystrokes("enter");
+    wait_for(cx, "b to end", |cx| state(&genie, cx, "t")["ended"] == "b3");
+    let sizes: Vec<String> = text("b").lines().filter(|l| l.contains(' ')).map(String::from).collect();
+    assert!(sizes.len() == 2 && sizes[1] != "24 80", "it was told its new size: {sizes:?}");
+    cx.run_until_parked();
+    genie.read_with(cx, |g, _| assert!(!g.typing_in_terminal(), "nothing to type into"));
+
+    // Leaving keeps it running; the keys do not stay with it.
+    cx.simulate_keystrokes("cmd-t");
+    genie.update(cx, |g, cx| g.deactivate(cx));
+    cx.run_until_parked();
+    genie.read_with(cx, |g, _| assert!(!g.typing_in_terminal() && terminal::get("t", "a").unwrap().running()));
+}
+
+#[gpui::test]
+fn a_view_can_move_between_terminals_with_cmd_arrows(cx: &mut TestAppContext) {
+    let source = "return { state = { split = true, moved = 0 },
+      on_open = function() for _, id in { 'a', 'b' } do genie.terminal.start(id, { '/bin/cat' }) end end,
+      view = function() return ui.row { ui.terminal 'a', ui.terminal 'b' } end,
+      keys = { { key = 'cmd-right', title = 'Right', when = function(s) return s.split end,
+        run = function(s) s.moved += 1 genie.terminal.select 'b' end },
+        { key = 'cmd-u', title = 'One', run = function(s) s.split = false end } } }";
+    let (genie, cx) = open(source, cx);
+    genie.update(cx, |g, cx| {
+        while !g.pending.is_empty() {
+            g.decide(true, false, cx);
+        }
+        assert!(platform::key_problems(&g.extensions["t"]).is_empty());
+        terminal::select("t", "a");
+    });
+    cx.run_until_parked();
+    let text = |id: &str| terminal::get("t", id).map(|t| t.text(None)).unwrap_or_default();
+
+    // From the input, where the others still move the cursor.
+    cx.simulate_input("ac");
+    cx.simulate_keystrokes("cmd-left x cmd-right y");
+    genie.read_with(cx, |g, _| assert_eq!(g.text, "xyac"));
+    assert_eq!(state(&genie, cx, "t")["moved"], 1);
+    assert_eq!(terminal::current("t").as_deref(), Some("b"));
+
+    // From a terminal, the keys go along.
+    terminal::select("t", "a");
+    cx.simulate_keystrokes("cmd-t 1 cmd-right 2");
+    wait_for(cx, "both", |_| text("a").contains('1') && text("b").contains('2'));
+    assert!(!text("a").contains('2'));
+    genie.read_with(cx, |g, _| assert!(g.typing_in_terminal()));
+
+    // When the view does not want it, it is the input's again.
+    cx.simulate_keystrokes("cmd-t cmd-u cmd-right z");
+    genie.read_with(cx, |g, _| assert_eq!(g.text, "xyacz"));
+    assert_eq!(state(&genie, cx, "t")["moved"], 2);
+
+    let command = "return { commands = { { name = 'c', title = 'C', key = 'cmd-left', run = function() end } } }";
+    let command = Extension::load("w", command, None).unwrap();
+    assert!(platform::key_problems(&command)[0].contains("belongs to genie"));
+    terminal::stop_all("t");
+}
+
+#[gpui::test]
+fn changed_code_must_ask_before_typing_into_a_terminal(cx: &mut TestAppContext) {
+    let (genie, cx) = open(TERMS, cx);
+    genie.update(cx, |g, cx| {
+        g.decide(true, false, cx);
+        g.decide(false, false, cx);
+    });
+    let text = || terminal::get("t", "a").unwrap().text(None);
+    // Claude's tools cannot type.
+    genie.update(cx, |g, cx| {
+        g.with("t", cx, |e| e.run_command(0, None, Origin::Tool(1)));
+        assert!(g.fault.take().unwrap().contains("key or click"));
+        // "Once" covers typing from the version that asked.
+        g.with_active(cx, |e| e.submit("first", None));
+        assert!(g.pending.is_empty());
+        let changed = TERMS.replace("title = 'Terms'", "title = 'Other'");
+        g.extensions.insert("t".into(), Extension::load("t", &changed, None).unwrap());
+        g.with_active(cx, |e| e.submit("second", None));
+        assert_eq!(g.pending.len(), 1);
+    });
+    wait_for(cx, "the first", |_| text().contains("first"));
+    assert!(!text().contains("second"));
+    genie.update(cx, |g, cx| g.decide(true, false, cx));
+    wait_for(cx, "the second", |_| text().contains("second"));
+
+    for (source, why) in [
+        ("return { view = function() return ui.row { ui.terminal 'x', ui.terminal 'x' } end }", "shown twice"),
+        ("return { widget = { place = 'top', view = function() return ui.terminal 'x' end } }", "only for the main"),
+    ] {
+        assert!(Extension::load("w", source, None).err().unwrap().contains(why), "{source}");
+    }
+    assert!(markdown::draw("ui.terminal 'x'").unwrap_err().contains("cannot hold a terminal"));
+    terminal::stop_all("t");
+    assert!(terminal::all("t").is_empty());
+}
+
+/// Movement is off in other tests. Time stands still in this one unless told.
+#[gpui::test]
+fn changes_glide_and_what_is_new_fades_in(cx: &mut TestAppContext) {
+    let start = Instant::now();
+    let at = |ms: u64| motion::NOW.set(Some(start + Duration::from_millis(ms)));
+    at(0);
+    const VIEW: &str = "return { animate = ANIMATE, state = { top = false, wide = 0.2 },
+      view = function(s) return ui.column {
+        s.top and ui.card { title = 'New', ui.text 'fresh' },
+        ui.card { title = 'Old', ui.text 'inner', ui.button { 'Press', on_click = function(s) s.hit = true end } },
+        ui.progress { value = s.wide } } end,
+      commands = { { name = 'c', title = 'C', run = function(s) s.top = not s.top s.wide = 0.8 end } } }";
+    let (genie, cx) = open("return { view = function() return ui.text 'x' end }", cx);
+    for (animate, name) in [(true, "moving"), (false, "plain")] {
+        at(0);
+        genie.update(cx, |g, _| g.still = false);
+        add(&genie, cx, name, &VIEW.replace("ANIMATE", &animate.to_string()));
+        genie.update(cx, |g, cx| g.activate(name, cx));
+        cx.simulate_resize(size(px(760.), px(480.)));
+        let top = |cx: &mut VisualTestContext, ms: u64| {
+            at(ms);
+            genie.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            (f32::from(cx.debug_bounds("text-inner").unwrap().top()), f32::from(cx.debug_bounds("text-Press").map_or(px(0.), |b| b.top())))
+        };
+        let before = top(cx, 1_000).0;
+        assert_eq!(top(cx, 2_000).0, before, "still when nothing changes");
+        genie.update(cx, |g, cx| g.with(name, cx, |e| e.run_command(0, None, Origin::User)));
+        let steps: Vec<f32> = [2_000, 2_040, 2_100, 2_160].map(|ms| top(cx, ms).0).into();
+        let after = top(cx, 3_000).0;
+        assert!(after > before + 40., "{before} {after}");
+        if !animate {
+            assert!(steps.iter().all(|s| *s == after), "asked not to: {steps:?}");
+            continue;
+        }
+        assert!((steps[0] - before).abs() < 1., "starts from where it was: {steps:?} {before}");
+        assert!(steps.windows(2).all(|w| w[0] < w[1]) && steps[3] < after, "{steps:?} to {after}");
+        // The new one is in its place at once, and only fades.
+        assert!(f32::from(cx.debug_bounds("text-fresh").unwrap().top()) < before + 1.);
+
+        // A click lands on what is seen, not on where it is going.
+        genie.update(cx, |g, cx| g.with(name, cx, |e| e.run_command(0, None, Origin::User)));
+        top(cx, 3_000);
+        top(cx, 3_400);
+        genie.update(cx, |g, cx| g.with(name, cx, |e| e.run_command(0, None, Origin::User)));
+        top(cx, 3_400);
+        cx.simulate_click(gpui::point(px(40.), px(before + 30.)), gpui::Modifiers::none());
+        assert_eq!(state(&genie, cx, name)["hit"], true);
+        top(cx, 3_800);
+        at(3_000);
+        top(cx, 3_000);
+
+        // Turning back midway starts from there.
+        genie.update(cx, |g, cx| g.with(name, cx, |e| e.run_command(0, None, Origin::User)));
+        top(cx, 3_000);
+        let midway = top(cx, 3_050).0;
+        genie.update(cx, |g, cx| g.with(name, cx, |e| e.run_command(0, None, Origin::User)));
+        assert!((top(cx, 3_050).0 - midway).abs() < 1.);
+        assert_eq!(top(cx, 4_000).0, after);
+    }
+    motion::NOW.set(None);
 }

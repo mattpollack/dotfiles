@@ -3,6 +3,7 @@
 //! approval bar are drawn here and are out of reach of extensions.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     process::Stdio,
     rc::Rc,
@@ -20,13 +21,14 @@ use crate::{
     approvals::Approvals,
     claude::{self, Claude, Event},
     control,
-    host::{self, Effect, Extension, Place, Run, Submit, Origin},
+    host::{self, Effect, Extension, Job, Place, Run, Submit, Origin},
     input::{InputEvent, TextInput},
     icons,
     layout::{Height, Layout},
+    motion::{self, Slide},
     markdown::{self, Block, Drawn},
     node::{Click, Icon, Item, Node},
-    panel, paths, system, theme,
+    panel, paths, system, terminal, theme,
 };
 
 #[path = "platform.rs"]
@@ -37,23 +39,28 @@ mod draw;
 mod words;
 #[path = "shell.rs"]
 mod shell;
+#[path = "terminals.rs"]
+mod terminals;
 use shell::Shell;
+use terminals::Terminals;
 use words::Words;
-pub use platform::reserved_key;
+pub use platform::key_problems;
 use platform::{Does, Peek, Platform};
 
-actions!(genie, [Quit, Stop, NewChat, Actions, HoldLayout]);
+actions!(genie, [Quit, Stop, NewChat, Actions, HoldLayout, TypeInTerminal]);
 
 pub const WIDTH: f32 = 760.;
+/// The conversation's usual width, which is what search.lua asks for too, so
+/// that going between them does not resize the window.
+pub const CHAT_WIDTH: f32 = 1100.;
 /// Window height with results showing. Without any it fits the input.
 pub const HEIGHT: f32 = 480.;
-/// Height a widget above the input may reach before it scrolls, and how much
-/// taller the window gets to make room.
-const TOP_WIDGET: f32 = 150.;
 /// What surrounds a drawing in the conversation, in width.
 const CHAT_INSET: f32 = 80.;
 /// How wide the window gets to fit a table, unasked.
 const WIDEST_TABLE: f32 = 1200.;
+/// The height of a row in a list.
+const ROW: f32 = 34.;
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 
 pub fn bind_keys(cx: &mut App) {
@@ -63,6 +70,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewChat, None),
         KeyBinding::new("cmd-k", Actions, None),
         KeyBinding::new("cmd-shift-l", HoldLayout, None),
+        KeyBinding::new("cmd-t", TypeInTerminal, None),
     ]);
 }
 
@@ -106,7 +114,12 @@ struct WidgetState {
     view: Option<Rc<Node>>,
     fault: Option<String>,
     refreshed: Option<Instant>,
+    /// For the list of one above the input.
+    scroll: ScrollHandle,
 }
+
+/// The most rows drawn of a list that is not the main one.
+const SHORT_LIST: usize = 12;
 
 /// Where a tree of elements is being drawn, and for whom.
 struct Scope<'a> {
@@ -115,6 +128,10 @@ struct Scope<'a> {
     compact: bool,
     /// In the conversation, which does the scrolling.
     inline: bool,
+    /// Above the input: a list scrolls by itself, so what is around it stays.
+    pinned: bool,
+    /// What moves in here glides, and what is new fades in.
+    moves: bool,
     /// Roughly how wide, for deciding which labels fit.
     width: f32,
     next_id: usize,
@@ -122,7 +139,17 @@ struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     fn new(owner: &'a str) -> Self {
-        Scope { owner, compact: false, inline: false, width: WIDTH - 60., next_id: 0 }
+        Scope { owner, compact: false, inline: false, pinned: false, moves: false, width: WIDTH - 60., next_id: 0 }
+    }
+}
+
+/// Whether a list can scroll by itself here: only rows and columns around it
+/// pass on how much room there is.
+fn can_pin(node: &Node) -> bool {
+    match node {
+        Node::List { .. } => true,
+        Node::Stack { children, .. } => children.iter().any(can_pin),
+        _ => false,
     }
 }
 
@@ -143,6 +170,9 @@ struct Behind {
     selected: usize,
 }
 
+/// What the window's frame is worked out from.
+type Arranged = (Layout, f32, f32);
+
 pub struct Genie {
     /// Views under the open one, most recent last. Escape goes back to them.
     behind: Vec<Behind>,
@@ -152,7 +182,7 @@ pub struct Genie {
     chat_layout: Layout,
     hold_layout: bool,
     /// How the window was last arranged.
-    placed: Rc<std::cell::Cell<Option<Layout>>>,
+    placed: Rc<RefCell<Option<Slide<Arranged>>>>,
     input: Entity<TextInput>,
     /// Mirror of the input's text, for deciding what to draw.
     text: String,
@@ -183,6 +213,8 @@ pub struct Genie {
     /// Why the active extension's latest handler or view failed.
     fault: Option<String>,
     selected: usize,
+    /// The row the arrow keys are on in a list above the input: whose, and its id.
+    picked: Option<(String, String)>,
 
     widgets: BTreeMap<String, WidgetState>,
     /// Widgets the user turned off, by extension name.
@@ -190,6 +222,7 @@ pub struct Genie {
     widget_menu: bool,
     platform: Platform,
     shell: Shell,
+    terminals: Terminals,
     /// Whether the panel is on screen.
     visible: bool,
     /// Nothing has been sent to Claude since launch.
@@ -286,6 +319,7 @@ impl Genie {
             view: None,
             fault: None,
             selected: 0,
+            picked: None,
             widgets: BTreeMap::new(),
             hidden_widgets: std::fs::read(hidden_widgets_file())
                 .ok()
@@ -294,11 +328,13 @@ impl Genie {
             widget_menu: false,
             platform: Platform::default(),
             shell: Shell::default(),
+            terminals: Terminals::new(cx),
             visible: true,
             first_prompt: true,
             redrawn: false,
             changed_outside: BTreeSet::new(),
-            still: system::reduce_motion(),
+            // Tests that are about movement turn it on.
+            still: cfg!(test) || system::reduce_motion(),
             approvals: Approvals::load(),
             pending: VecDeque::new(),
             running: HashMap::new(),
@@ -350,6 +386,7 @@ impl Genie {
             self.broken.remove(name);
             self.extensions.remove(name);
             self.widgets.remove(name);
+            terminal::stop_all(name);
             self.reset(name);
             if self.active.as_ref() == Some(name) {
                 self.deactivate(cx);
@@ -674,6 +711,20 @@ impl Genie {
         cx.notify();
     }
 
+    /// How much taller the window gets to make room for widgets above the input.
+    fn top_room(&self) -> f32 {
+        self.widgets
+            .iter()
+            .filter(|(name, state)| {
+                !self.hidden_widgets.contains(*name)
+                    && (state.fault.is_some() || state.view.as_ref().is_some_and(|v| !v.is_blank()))
+            })
+            .filter_map(|(name, _)| self.extensions.get(name)?.widget.as_ref())
+            .filter(|w| w.place == Place::Top)
+            .map(|w| w.height)
+            .fold(0., f32::max)
+    }
+
     fn draw_widgets(&self, place: Place, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut drawn = vec![];
         for (i, (name, state)) in self.widgets.iter().enumerate() {
@@ -691,8 +742,8 @@ impl Genie {
                     .into_any_element(),
                 (None, Some(view)) if !view.is_blank() => {
                     let top = place == Place::Top;
-                    let mut scope = Scope { compact: !top, inline: top, ..Scope::new(name) };
-                    self.draw_node(view, &mut scope, cx)
+                    let mut scope = Scope { compact: !top, inline: top, pinned: top && can_pin(view), ..Scope::new(name) };
+                    self.draw_tree(view, &mut scope, cx)
                 }
                 _ => continue,
             };
@@ -700,12 +751,17 @@ impl Genie {
                 Place::Bar => (26., 260.),
                 Place::Footer => (18., 160.),
                 Place::Top => {
+                    let height = extension.widget.as_ref().map_or(0., |w| w.height);
+                    let listing = state.view.as_ref().is_some_and(|v| can_pin(v));
                     drawn.push(
                         div()
                             .id(("widget", i))
                             .flex_none()
-                            .max_h(theme::sz(TOP_WIDGET))
-                            .overflow_y_scroll()
+                            .max_h(theme::sz(height))
+                            .map(|d| match listing {
+                                true => d.flex().flex_col().overflow_hidden(),
+                                false => d.overflow_y_scroll(),
+                            })
                             .px_4()
                             .py_2()
                             .border_b_1()
@@ -803,7 +859,11 @@ impl Genie {
                 if run.origin == Origin::Background && self.platform.declined.contains(name) {
                     return;
                 }
-                let allowed = self.approvals.allows(name, &source, &run.argv[0]);
+                if run.job.as_ref().is_some_and(|job| !self.job_is_needed(name, job)) {
+                    return;
+                }
+                let allowed = self.approvals.allows(name, &source, &run.argv[0])
+                    || run.job.as_ref().is_some_and(|job| self.may_send(name, &source, job));
                 let command = Pending { extension: name.to_string(), source, run };
                 if allowed {
                     self.run(command, cx);
@@ -814,6 +874,7 @@ impl Genie {
             Effect::Cancel(key) => {
                 self.running.remove(&(name.to_string(), key));
             }
+            Effect::Terminal(what) => self.terminal_do(name, what, cx),
             Effect::OpenExtension(other) => self.activate(&other, cx),
             Effect::SetMode { ai } => {
                 // Only the extension being typed into may move the toggle.
@@ -851,8 +912,11 @@ impl Genie {
     }
 
     fn run(&mut self, command: Pending, cx: &mut Context<Self>) {
-        let Pending { extension, source, run: Run { argv, callback, latest, max_lines, origin } } =
+        let Pending { extension, source, run: Run { argv, callback, latest, max_lines, origin, job } } =
             command;
+        if let Some(job) = job {
+            return self.do_job(&extension, &source, argv, job, cx);
+        }
         let key = latest.map(|key| (extension.clone(), key));
         let output = cx.background_executor().spawn(execute(argv, max_lines));
         let task = cx.spawn(async move |this, cx| {
@@ -924,7 +988,7 @@ impl Genie {
 
     fn sync_placeholder(&mut self, cx: &mut Context<Self>) {
         let about = self.platform.attached.as_ref().map(|i| format!("Ask about “{}”…", i.title));
-        let text = about.or_else(|| self
+        let text = self.terminal_placeholder().or(about).or_else(|| self
             .current()
             .map(|e| {
                 let own = if self.typing_to_claude() { None } else { e.placeholder() };
@@ -978,7 +1042,7 @@ impl Genie {
                     value: path,
                     title: command.title.clone(),
                     subtitle: e.title.clone(),
-                    accessory: command.key.clone().unwrap_or_else(|| "Command".into()),
+                    accessory: command.key.as_deref().map(platform::symbols).unwrap_or_else(|| "Command".into()),
                     ..Default::default()
                 });
             }
@@ -988,6 +1052,7 @@ impl Genie {
 
     fn changed(&mut self, text: String, cx: &mut Context<Self>) {
         self.text = text;
+        self.picked = None;
         self.selected = 0;
         self.platform.menu = None;
         self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1002,6 +1067,10 @@ impl Genie {
         }
         if self.typed_command().is_some() {
             return self.run_typed(cx);
+        }
+        if let Some((name, item)) = self.picked_row() {
+            self.picked = None;
+            return self.pick_row(&name, &item, cx);
         }
         let selected = self.selected_item();
         if self.palette().is_some() && let Some(item) = selected {
@@ -1039,6 +1108,77 @@ impl Genie {
             self.list_scroll.scroll_to_item(self.selected, ScrollStrategy::Center);
             self.sync_preview(cx);
             cx.notify();
+        } else {
+            self.pick_by(by, cx);
+        }
+    }
+
+    /// The rows above the input that the arrow keys can reach: at home, with
+    /// nothing typed and no results to move through instead.
+    fn rows_above(&self) -> Vec<(String, Item)> {
+        let listed = self.view.as_ref().and_then(|v| Some(v.list()?.0.len())).unwrap_or(0);
+        if self.active.is_some() || !self.text.is_empty() || listed > 0 {
+            return vec![];
+        }
+        let on_top = |name: &String| {
+            let widget = self.extensions.get(name).and_then(|e| e.widget.as_ref());
+            widget.is_some_and(|w| w.place == Place::Top) && !self.hidden_widgets.contains(name)
+        };
+        self.widgets
+            .iter()
+            .filter(|(name, state)| on_top(name) && state.fault.is_none())
+            .filter_map(|(name, state)| Some((name, state.view.as_ref()?.list()?.0)))
+            .flat_map(|(name, items)| items.iter().take(SHORT_LIST).map(|i| (name.clone(), i.clone())))
+            .collect()
+    }
+
+    fn picked_row(&self) -> Option<(String, Item)> {
+        let (name, id) = self.picked.as_ref()?;
+        self.rows_above().into_iter().find(|(n, item)| n == name && item.id == *id)
+    }
+
+    /// The first press lands on the first row, and up from there lets go.
+    /// Rows are known by id, since they may be sorted again at any time.
+    fn pick_by(&mut self, by: isize, cx: &mut Context<Self>) {
+        let rows = self.rows_above();
+        let at = self.picked.as_ref().and_then(|(name, id)| rows.iter().position(|(n, i)| n == name && i.id == *id));
+        let to = match at {
+            Some(at) => at.checked_add_signed(by).map(|to| to.min(rows.len() - 1)),
+            None => Some(0),
+        };
+        self.picked = to.and_then(|to| rows.get(to)).map(|(name, item)| (name.clone(), item.id.clone()));
+        if let Some((name, id)) = &self.picked
+            && let Some(state) = self.widgets.get(name)
+            && let Some((items, _)) = state.view.as_ref().and_then(|v| v.list())
+            && let Some(index) = items.iter().position(|i| i.id == *id)
+            && let Some(all) = state.scroll.bounds_for_item(0)
+        {
+            let lines = items.len().min(SHORT_LIST) + usize::from(items.len() > SHORT_LIST);
+            let row = all.size.height / lines as f32;
+            let (top, room) = (row * index as f32, state.scroll.bounds().size.height);
+            let mut offset = state.scroll.offset();
+            offset.y = offset.y.min(-(top + row - room)).max(-top).min(px(0.));
+            state.scroll.set_offset(offset);
+        }
+        cx.notify();
+    }
+
+    /// What clicking the row does.
+    fn pick_row(&mut self, name: &str, item: &Item, cx: &mut Context<Self>) {
+        let view = self.widgets.get(name).and_then(|w| w.view.clone());
+        let on_select = view.as_ref().and_then(|v| v.list()).and_then(|(_, f)| f.cloned());
+        self.pick_item(name, on_select.as_ref(), item, cx);
+    }
+
+    fn pick_item(&mut self, owner: &str, on_select: Option<&mlua::Function>, item: &Item, cx: &mut Context<Self>) {
+        match on_select {
+            Some(f) => drop(self.with(owner, cx, |e| e.call(f, Some(item)))),
+            None if !item.kind.is_empty() => self.act(item.clone(), None, cx),
+            None if !item.url.is_empty() => {
+                let (kind, value) = ("url".into(), item.url.clone());
+                self.act(Item { kind, value, ..item.clone() }, None, cx)
+            }
+            None => {}
         }
     }
 
@@ -1053,6 +1193,8 @@ impl Genie {
     /// Escape: close menus, drop what the prompt is about, clear the text, close the reply, leave the extension, then hide.
     fn back(&mut self, cx: &mut Context<Self>) {
         if self.platform.menu.take().is_some() {
+        } else if self.picked_row().is_some() {
+            self.picked = None;
         } else if self.widget_menu {
             self.widget_menu = false;
         } else if self.platform.attached.take().is_some() {
@@ -1230,14 +1372,39 @@ impl Genie {
         // Keep titles lined up when only some items have an icon.
         let icons = items.iter().any(|item| item.icon.is_some());
         let this = cx.entity();
-        uniform_list("list", items.len(), move |range, _, _| {
+        // Behind the rows, so that it can slide from one to the next.
+        let scroll = self.list_scroll.clone();
+        let highlight = (!items.is_empty()).then(|| {
+            let (to, length) = (selected as f32, if self.still { Duration::ZERO } else { motion::SELECTION });
+            motion::follow("highlight", to, to, length, move |row| {
+                let paint = move |bounds: gpui::Bounds<gpui::Pixels>, _: (), window: &mut Window, _: &mut App| {
+                    let height = theme::sz(ROW).to_pixels(window.rem_size());
+                    let top = scroll.0.borrow().base_handle.offset().y + height * row;
+                    let at = gpui::Bounds::new(
+                        bounds.origin + gpui::point(px(0.), top),
+                        size(bounds.size.width, height),
+                    );
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        window.paint_quad(
+                            gpui::fill(at, theme::select_bg())
+                                .corner_radii(px(6.))
+                                .border_widths(gpui::Edges { left: px(2.), ..Default::default() })
+                                .border_color(accent),
+                        )
+                    });
+                };
+                canvas(|_, _, _| {}, paint).absolute().size_full().into_any_element()
+            })
+        });
+        let list = uniform_list("list", items.len(), move |range, _, _| {
             range
                 .map(|i| {
                     let item = &items[i];
                     let (this, on_pick, picked) = (this.clone(), on_pick.clone(), item.clone());
                     div()
                         .id(i)
-                        .h(theme::sz(34.))
+                        .debug_selector(|| format!("item-{i}"))
+                        .h(theme::sz(ROW))
                         .px_3()
                         .border_l_2()
                         .border_color(gpui::transparent_black())
@@ -1245,7 +1412,6 @@ impl Genie {
                         .items_center()
                         .gap_3()
                         .rounded_md()
-                        .when(i == selected, |d| d.bg(theme::select_bg()).border_color(accent))
                         .hover(|d| d.bg(theme::bg_hover()))
                         .when(icons, |d| {
                             d.child(match &item.icon {
@@ -1276,24 +1442,59 @@ impl Genie {
         })
         .track_scroll(self.list_scroll.clone())
         .flex_1()
-        .min_h_0()
-        .into_any_element()
+        .min_h_0();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(highlight)
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Draw a whole tree, whose parts glide into place as it changes.
+    fn draw_tree(&self, node: &Node, scope: &mut Scope, cx: &mut Context<Self>) -> AnyElement {
+        let wanted = self.extensions.get(scope.owner).is_none_or(|e| e.animate);
+        scope.moves = wanted && !self.still && !scope.compact;
+        self.draw_part("tree", node, scope, cx)
+    }
+
+    fn draw_part(&self, key: &str, node: &Node, scope: &mut Scope, cx: &mut Context<Self>) -> AnyElement {
+        let drawn = self.draw_node(node, scope, cx);
+        match scope.moves {
+            true => motion::glide(key.to_string(), drawn).into_any_element(),
+            false => drawn,
+        }
     }
 
     fn draw_node(&self, node: &Node, scope: &mut Scope, cx: &mut Context<Self>) -> AnyElement {
         scope.next_id += 1;
         let compact = scope.compact;
         match node {
-            Node::Stack { row, gap, pad, grow, children } => {
+            Node::Stack { row, gap, pad, grow, children, keys } => {
                 let has_list = node.list().is_some();
+                let fills = node.fills();
+                // Terminals side by side are as tall as the row.
+                let level = *row && !(fills && !node.terminals().is_empty());
                 div()
                     .flex()
                     .min_w_0()
-                    .map(|d| if *row { d.flex_row().items_center() } else { d.flex_col() })
-                    .when(*grow || has_list, |d| d.flex_1().min_h_0())
+                    .map(|d| if *row { d.flex_row() } else { d.flex_col() })
+                    .when(level, |d| d.items_center())
+                    .map(|d| match has_list && scope.pinned {
+                        // As tall as its contents until there is no more room.
+                        true => d.min_h_0(),
+                        false => d.when(*grow > 0. || fills, |mut d| {
+                            d = d.flex_1().min_h_0();
+                            d.style().flex_grow = Some(if *grow > 0. { *grow } else { 1. });
+                            d
+                        }),
+                    })
                     .gap(theme::sz(*gap))
                     .p(theme::sz(*pad))
-                    .children(children.iter().map(|c| self.draw_node(c, scope, cx)).collect::<Vec<_>>())
+                    .children(children.iter().zip(keys).map(|(c, key)| self.draw_part(key, c, scope, cx)).collect::<Vec<_>>())
                     .into_any_element()
             }
             Node::Text { text, size, color, mono, bold } => {
@@ -1317,10 +1518,11 @@ impl Genie {
             Node::Icon { icon, size } => {
                 draw_icon(icon, if compact { size.min(18.) } else { *size }).into_any_element()
             }
-            Node::Card { title, note, children } => {
+            Node::Card { title, note, children, keys } => {
                 let inner = Scope { width: scope.width - 24., next_id: scope.next_id, ..*scope };
                 let outer = std::mem::replace(scope, inner);
-                let children: Vec<_> = children.iter().map(|c| self.draw_node(c, scope, cx)).collect();
+                let children: Vec<_> =
+                    children.iter().zip(keys).map(|(c, key)| self.draw_part(key, c, scope, cx)).collect();
                 *scope = Scope { next_id: scope.next_id, ..outer };
                 let heading = div()
                     .flex()
@@ -1330,6 +1532,7 @@ impl Genie {
                     .child(div().text_size(theme::sz(12.)).text_color(theme::muted()).child(note.clone()));
                 div()
                     .min_w_0()
+                    .when(!node.terminals().is_empty() && node.fills(), |d| d.flex_1().min_h_0())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1342,15 +1545,33 @@ impl Genie {
                     .children(children)
                     .into_any_element()
             }
-            Node::Grid { cols, children } => {
+            Node::Grid { cols, children, keys } => {
                 let width = scope.width;
                 scope.width = width / *cols as f32 - 12.;
-                let children: Vec<_> =
-                    children.iter().map(|c| div().min_w_0().child(self.draw_node(c, scope, cx))).collect();
+                // With terminals in it, the rows share the height there is.
+                let fills = !node.terminals().is_empty() && node.fills();
+                let rows = children.len().div_ceil(*cols as usize) as u16;
+                let children: Vec<_> = children
+                    .iter()
+                    .zip(keys)
+                    .map(|(c, key)| {
+                        div()
+                            .min_w_0()
+                            .when(fills, |d| d.min_h_0().flex().flex_col())
+                            .child(self.draw_part(key, c, scope, cx))
+                    })
+                    .collect();
                 scope.width = width;
-                div().grid().grid_cols(*cols).gap_3().children(children).into_any_element()
+                div()
+                    .grid()
+                    .grid_cols(*cols)
+                    .gap_3()
+                    .when(fills, |d| d.flex_1().min_h_0().grid_rows(rows))
+                    .children(children)
+                    .into_any_element()
             }
             Node::Figure(figure) => self.draw_figure(figure, scope, cx),
+            Node::Terminal { id, rows, grow } => self.draw_terminal(scope.owner, id, *rows, *grow, cx),
             Node::Button { label, on_click: Click::Ask(text) } => {
                 let text = text.clone();
                 button(("node", scope.next_id), label)
@@ -1370,17 +1591,24 @@ impl Genie {
             Node::List { items, on_select } => {
                 let f = on_select.clone();
                 let owner = scope.owner.to_string();
-                let pick = move |this: &mut Self, item: &Item, cx: &mut Context<Self>| match &f {
-                    Some(f) => drop(this.with(&owner, cx, |e| e.call(f, Some(item)))),
-                    None if !item.kind.is_empty() => this.act(item.clone(), None, cx),
-                    None if !item.url.is_empty() => {
-                        let (kind, value) = ("url".into(), item.url.clone());
-                        this.act(Item { kind, value, ..item.clone() }, None, cx)
-                    }
-                    None => {}
+                let pick = move |this: &mut Self, item: &Item, cx: &mut Context<Self>| {
+                    this.pick_item(&owner, f.as_ref(), item, cx)
                 };
                 if scope.inline {
-                    self.draw_short_list(items, scope.next_id, pick, cx)
+                    let picked = self.picked_row().filter(|(name, _)| scope.pinned && name == scope.owner);
+                    let picked = picked.map(|(_, item)| item.id);
+                    let list = self.draw_short_list(items, picked.as_deref(), scope.next_id, pick, cx);
+                    if !scope.pinned {
+                        return list;
+                    }
+                    div()
+                        .id(("pinned-list", scope.next_id))
+                        .debug_selector(|| "pinned-list".into())
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .when_some(self.widgets.get(scope.owner), |d, w| d.track_scroll(&w.scroll))
+                        .child(list)
+                        .into_any_element()
                 } else {
                     self.draw_list(items.clone(), pick, cx)
                 }
@@ -1544,14 +1772,15 @@ impl Genie {
             return None;
         }
         let from = self.messages.iter().rposition(|m| m.role == Role::User)?;
-        Some(
+        Some(self.appear(
             div()
                 .flex_none()
                 .p_2()
                 .border_t_1()
                 .border_color(theme::border())
                 .child(self.draw_chat(from, cx).max_h(theme::sz(170.))),
-        )
+            "reply".into(),
+        ))
     }
 
     fn draw_approval(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1559,6 +1788,17 @@ impl Genie {
         // Debug-quote arguments so spacing and newlines cannot hide anything.
         let line = command.run.argv.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join(" ");
         let always = format!("Always allow {:?} until edited", command.run.argv[0]);
+        let file = format!("{}.lua", command.extension);
+        let (asks, line) = match &command.run.job {
+            None => (format!("{file} wants to run a command"), line),
+            Some(Job::Start { cwd, .. }) => {
+                let place = cwd.as_ref().map(|c| format!("\nin {c:?}")).unwrap_or_default();
+                (format!("{file} wants to start a terminal, and to be able to type into it"), line + &place)
+            }
+            Some(Job::Send { text, .. }) => {
+                (format!("{file} has changed, and wants to type {text:?} into the terminal running"), line)
+            }
+        };
         Some(
             div()
                 .p_3()
@@ -1571,7 +1811,7 @@ impl Genie {
                 .child(
                     div()
                         .text_color(theme::yellow())
-                        .child(format!("{}.lua wants to run a command", command.extension)),
+                        .child(asks),
                 )
                 .child(
                     div()
@@ -1611,9 +1851,15 @@ impl Genie {
         } else {
             self.current().map(|e| e.title.clone()).unwrap_or_default()
         };
+        if self.typing_in_terminal() {
+            return (left, "⌘C Copy   ⌘V Paste   ⌘T Back to the input".into());
+        }
         if self.typed_command().is_some() {
             let right = format!("↵ Run in {}   ↑ Earlier   ⌘↵ Ask Claude", self.shell_dir());
             return (left, right);
+        }
+        if self.platform.menu.is_none() && self.picked_row().is_some() {
+            return (left, "↵ Open   ↑↓ Move   esc Back".into());
         }
         let item = self.selected_item().filter(|i| !i.kind.is_empty());
         let first = item.as_ref().and_then(|i| self.choices(i).into_iter().next());
@@ -1628,12 +1874,64 @@ impl Genie {
         } else {
             self.current().filter(|_| !self.typing_to_claude()).and_then(Extension::submit_label)
         };
+        let keyed = self.palette().is_none() && self.current().is_some_and(|e| !e.keys.is_empty());
+        let more = if keyed { "⌘K Actions   " } else { "" };
         let right = match enter {
             Some(label) if item.is_some() => format!("↵ {label}   ⌘K Actions   ⌘↵ Claude   ⇥ Mode"),
-            Some(label) => format!("↵ {label}   ⌘↵ Ask Claude   ⇥ Mode"),
-            None => "↵ Ask Claude   ⇥ Mode".into(),
+            Some(label) => format!("↵ {label}   {more}⌘↵ Ask Claude   ⇥ Mode"),
+            None => format!("↵ Ask Claude   {more}⇥ Mode"),
         };
         (left, right)
+    }
+
+    /// The shortcuts that work right now, drawn here so that every extension's
+    /// are shown, in the same place. They can be clicked too.
+    fn draw_shortcuts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let keys = self.shown_keys();
+        if keys.is_empty() {
+            return None;
+        }
+        let chips = keys.into_iter().enumerate().map(|(i, (choice, item))| {
+            div()
+                .id(("shortcut", i))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .text_color(theme::muted())
+                .hover(|d| d.text_color(theme::fg()))
+                .child(
+                    div()
+                        .px_2()
+                        .rounded_md()
+                        .bg(theme::bg_hover())
+                        .text_color(theme::fg())
+                        .child(platform::symbols(choice.key.as_deref().unwrap_or_default())),
+                )
+                .child(choice.title.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.perform(choice.does.clone(), item.clone(), cx);
+                    window.focus(&this.input.focus_handle(cx));
+                    cx.notify();
+                }))
+        });
+        Some(self.appear(
+            div()
+                .debug_selector(|| "shortcuts".into())
+                .flex_none()
+                .px_4()
+                .py_1()
+                .flex()
+                .flex_wrap()
+                .gap_x_4()
+                .gap_y_1()
+                .border_t_1()
+                .border_color(theme::border())
+                .text_size(theme::sz(12.))
+                .children(chips),
+            "shortcuts".into(),
+        ))
     }
 
     /// The button left of the input. Claude's side of it is always drawn the
@@ -1644,17 +1942,24 @@ impl Genie {
             _ => "✦ AI".to_string(),
         };
         let label = if self.typed_command().is_some() { "$ Shell".into() } else { label };
+        let label = if self.typing_in_terminal() { "▸ Terminal".into() } else { label };
         let color = self.accent();
         tinted_button("mode", &label, color)
             .text_size(theme::sz(13.))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_mode(cx);
+                match this.typing_in_terminal() {
+                    true => this.toggle_terminal(cx),
+                    false => this.toggle_mode(cx),
+                }
                 window.focus(&this.input.focus_handle(cx));
             }))
     }
 
     /// The colour of whatever typing goes to. Violet always means Claude.
     fn accent(&self) -> Rgba {
+        if self.typing_in_terminal() {
+            return theme::aqua();
+        }
         if self.typed_command().is_some() {
             return theme::orange();
         }
@@ -1716,15 +2021,15 @@ impl Genie {
     fn draw_short_list(
         &self,
         items: &Rc<Vec<Item>>,
+        selected: Option<&str>,
         id: usize,
         pick: impl Fn(&mut Self, &Item, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        const ROWS: usize = 12;
         let pick = Rc::new(pick);
         let rows: Vec<_> = items
             .iter()
-            .take(ROWS)
+            .take(SHORT_LIST)
             .enumerate()
             .map(|(i, item)| {
                 let (pick, picked) = (pick.clone(), item.clone());
@@ -1738,6 +2043,7 @@ impl Genie {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|d| d.bg(theme::bg_hover()))
+                    .when(selected == Some(item.id.as_str()), |d| d.bg(theme::select_bg()))
                     .children(item.icon.as_ref().map(|icon| draw_icon(icon, 18.)))
                     .child(div().truncate().child(SharedString::from(item.title.clone())))
                     .child(
@@ -1750,7 +2056,7 @@ impl Genie {
                     .on_click(cx.listener(move |this, _, _, cx| pick(this, &picked, cx)))
             })
             .collect();
-        let more = items.len().saturating_sub(ROWS);
+        let more = items.len().saturating_sub(SHORT_LIST);
         div()
             .id(("short-list", id))
             .flex()
@@ -1776,7 +2082,7 @@ impl Genie {
             .border_1()
             .border_color(theme::border())
             .bg(theme::bg_dark())
-            .child(self.draw_node(&view, &mut scope, cx))
+            .child(self.draw_tree(&view, &mut scope, cx))
             .into_any_element()
     }
 
@@ -1826,7 +2132,12 @@ impl Genie {
                             .flex_none()
                             .text_size(theme::sz(12.))
                             .text_color(theme::muted())
-                            .child(choice.from.clone()),
+                            .flex()
+                            .gap_3()
+                            .child(choice.from.clone())
+                            .children(choice.key.as_deref().map(|key| {
+                                div().text_color(theme::fg()).child(platform::symbols(key))
+                            })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.perform(does.clone(), item.clone(), cx);
@@ -1867,7 +2178,7 @@ impl Genie {
             Peek::Image(path) => div().child(img(path.clone()).max_w_full().max_h(theme::sz(340.))),
             Peek::Fault(error) => div().text_color(theme::red()).child(error.clone()),
             Peek::Node { owner, view } => {
-                div().child(self.draw_node(view, &mut Scope::new(owner), cx))
+                div().child(self.draw_tree(view, &mut Scope::new(owner), cx))
             }
         };
         let name = format!("preview-{}-{}", pane.item.source, pane.item.id);
@@ -1902,7 +2213,8 @@ impl Genie {
     }
 
     fn width(&self) -> f32 {
-        self.layout().width.unwrap_or(WIDTH).min(panel::screen().room().0)
+        let usual = if self.front().is_none() && !self.hold_layout { CHAT_WIDTH } else { WIDTH };
+        self.layout().width.unwrap_or(usual).min(panel::screen().room().0)
     }
 
     /// Follow the latest turn's last drawing. A turn without one leaves the
@@ -1918,7 +2230,7 @@ impl Genie {
                 // Make room for a table unless told otherwise: how wide it
                 // needs to be is known here better than by whoever wrote it.
                 let wanted = b.needs_width() + CHAT_INSET;
-                if layout.width.is_none() && wanted > WIDTH {
+                if layout.width.is_none() && wanted > CHAT_WIDTH {
                     layout.width = Some(wanted.min(WIDEST_TABLE));
                 }
                 Some(layout)
@@ -2085,7 +2397,8 @@ fn color_of(name: &str) -> Rgba {
 }
 
 impl Render for Genie {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_terminal_focus(window, cx);
         let expanded = self.has_results();
         let layout = self.layout();
         let screen = panel::screen();
@@ -2093,7 +2406,7 @@ impl Render for Genie {
         // A list has no height of its own, and the menu and palette are lists.
         let listing = self.platform.menu.is_some()
             || self.palette().is_some()
-            || self.front().is_some() && self.view.as_ref().is_some_and(|v| v.list().is_some());
+            || self.front().is_some() && self.view.as_ref().is_some_and(|v| v.fills());
         let fit = layout.height == Height::Fit && !listing;
         let (body, body_name) = if let Some(menu) = self.draw_menu(cx) {
             (menu, "menu".to_string())
@@ -2101,11 +2414,11 @@ impl Render for Genie {
             (self.draw_list(items, |this, item, cx| this.act(item.clone(), None, cx), cx), "palette".into())
         } else if let Some(view) = self.view.clone() {
             let owner = self.front().unwrap_or_default();
-            let drawn = self.draw_node(&view, &mut Scope { width: width - 60., ..Scope::new(&owner) }, cx);
-            // A list scrolls itself.
-            let drawn = match view.list() {
-                Some(_) => drawn,
-                None => div()
+            let drawn = self.draw_tree(&view, &mut Scope { width: width - 60., ..Scope::new(&owner) }, cx);
+            // Lists and terminals scroll themselves.
+            let drawn = match view.fills() {
+                true => drawn,
+                false => div()
                     .id("view")
                     .w_full()
                     .map(|d| if fit { d.min_h_0() } else { d.h_full() })
@@ -2136,9 +2449,18 @@ impl Render for Genie {
         let (left, right) = self.footer();
         let top = self.draw_widgets(Place::Top, cx);
         let usual = if let Height::Points(height) = layout.height { height } else { HEIGHT };
-        let full = (usual + if top.is_empty() { 0. } else { TOP_WIDGET }).min(screen.room().1);
+        let full = (usual + self.top_room()).min(screen.room().1);
         let fixed = expanded && !fit;
         let placed = self.placed.clone();
+        // On the way to a new size, lay things out for where it is going, so
+        // that text does not wrap differently at every step. The height may
+        // follow along, except that terminals are told of every size.
+        // That goes for the first frame too, before it has begun to move.
+        let off = |a: f32, b: f32| (a - b).abs() > 0.5;
+        let sliding = placed.borrow().as_ref().is_some_and(Slide::moving)
+            || panel::frame().is_some_and(|f| off(f.width, width) || fixed && off(f.height, full));
+        let terminals = self.view.as_ref().is_some_and(|v| !v.terminals().is_empty());
+        let still = self.still;
         let mut bar: Vec<_> = self.draw_selection(cx).into_iter().collect();
         bar.extend(self.draw_widgets(Place::Bar, cx));
         let footer_widgets = self.draw_widgets(Place::Footer, cx);
@@ -2180,8 +2502,8 @@ impl Render for Genie {
 
         let content = div()
             .relative()
-            .w_full()
-            .when(fixed, |d| d.h_full())
+            .map(|d| if sliding { d.w(px(width)) } else { d.w_full() })
+            .when(fixed, |d| if sliding && terminals { d.h(px(full)) } else { d.h_full() })
             .flex_none()
             .flex()
             .flex_col()
@@ -2194,9 +2516,22 @@ impl Render for Genie {
                         let height = height.min(screen.room().1);
                         let now = window.viewport_size();
                         let off = |now: gpui::Pixels, wanted: f32| (f32::from(now) - wanted).abs() > 0.5;
-                        if off(now.height, height) || off(now.width, width) || placed.get() != Some(layout) {
-                            placed.set(Some(layout));
-                            let frame = layout.frame(&screen, (width, height), full);
+                        let mut slide = placed.borrow_mut();
+                        let reason = (layout, width, height);
+                        let changed = slide.as_ref().is_none_or(|s| s.reason != reason);
+                        if changed || slide.as_ref().is_some_and(|s| !s.landed) || off(now.height, height) || off(now.width, width) {
+                            let to = || layout.frame(&screen, (width, height), full);
+                            if changed {
+                                // From wherever it is, even halfway somewhere else.
+                                let from = panel::frame().filter(|_| !still);
+                                *slide = Some(Slide::new(reason, from.unwrap_or_else(to), to(), !layout.input_below));
+                            }
+                            let slide = slide.as_mut().unwrap();
+                            let (frame, done) = slide.step();
+                            slide.landed = done;
+                            if !done {
+                                window.request_animation_frame();
+                            }
                             window.defer(cx, move |window, cx| panel::place(frame, window, cx));
                         }
                     },
@@ -2224,6 +2559,7 @@ impl Render for Genie {
                 d.child(self.appear(row, body_name))
             })
             .children(self.draw_reply(cx))
+            .children(self.draw_shortcuts(cx))
             .children(unsettled.map(|text| {
                 div()
                     .flex_none()
@@ -2296,6 +2632,7 @@ impl Render for Genie {
             .size_full()
             .flex()
             .flex_col()
+            .when(sliding && layout.input_below, |d| d.justify_end())
             .overflow_hidden()
             .bg(theme::bg())
             .text_color(theme::fg())
@@ -2309,6 +2646,7 @@ impl Render for Genie {
             }))
             .on_action(cx.listener(|this, _: &NewChat, _, cx| this.new_chat(cx)))
             .on_action(cx.listener(|this, _: &Actions, _, cx| this.toggle_menu(cx)))
+            .on_action(cx.listener(|this, _: &TypeInTerminal, _, cx| this.toggle_terminal(cx)))
             .on_action(cx.listener(|this, _: &HoldLayout, _, cx| {
                 this.hold_layout = !this.hold_layout;
                 let _ = match this.hold_layout {
@@ -2317,6 +2655,7 @@ impl Render for Genie {
                 };
                 cx.notify();
             }))
+            .key_context(self.arrows_context().as_str())
             .on_key_down(cx.listener(|this, event, _, cx| this.key_down(event, cx)))
             .child(content)
     }

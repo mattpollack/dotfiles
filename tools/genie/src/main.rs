@@ -9,10 +9,12 @@ mod icons;
 mod input;
 mod layout;
 mod markdown;
+mod motion;
 mod node;
 mod panel;
 mod paths;
 mod system;
+mod terminal;
 mod theme;
 
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
@@ -29,9 +31,9 @@ fn check(files: &[String]) -> i32 {
         let result = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
             .and_then(|source| host::Extension::load(&name, &source, None))
-            .and_then(|extension| match app::reserved_key(&extension) {
-                Some(key) => Err(format!("{key} belongs to genie; choose another key for that command")),
-                None => Ok(extension),
+            .and_then(|extension| match app::key_problems(&extension) {
+                problems if problems.is_empty() => Ok(extension),
+                problems => Err(problems.join("\n")),
             });
         match result {
             Ok(_) => println!("{file}: ok"),

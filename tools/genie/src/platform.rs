@@ -27,15 +27,70 @@ const ATTACHMENT: usize = 16_000;
 /// Keys the app keeps for itself.
 const RESERVED: &[&str] = &[
     "cmd-q", "cmd-.", "cmd-n", "cmd-k", "cmd-enter", "cmd-a", "cmd-c", "cmd-v", "cmd-x", "cmd-z",
-    "cmd-shift-l", "cmd-left", "cmd-right", "cmd-up", "cmd-down", "ctrl-a", "ctrl-e",
+    "cmd-shift-l", "cmd-t", "cmd-left", "cmd-right", "cmd-up", "cmd-down", "ctrl-a", "ctrl-e",
 ];
 
-/// The first of an extension's keys that genie keeps for itself, for
-/// `genie check` to report before anyone tries it.
-pub fn reserved_key(extension: &Extension) -> Option<String> {
-    extension.commands.iter().filter_map(|c| c.key.clone()).find(|key| {
-        gpui::Keystroke::parse(key).is_ok_and(|k| RESERVED.contains(&k.unparse().as_str()))
-    })
+/// These move the cursor in the text, unless the view in front wants them.
+pub(super) const ARROWS: [&str; 4] = ["cmd-left", "cmd-right", "cmd-up", "cmd-down"];
+
+/// As `usable`, for the shortcuts of a view, which may have cmd with an arrow.
+fn usable_in_view(key: &str) -> Result<String, &'static str> {
+    match Keystroke::parse(key).map(|k| k.unparse()) {
+        Ok(key) if ARROWS.contains(&key.as_str()) => Ok(key),
+        _ => usable(key),
+    }
+}
+
+/// A key as macOS will report it, or why an extension cannot have it.
+fn usable(key: &str) -> Result<String, &'static str> {
+    let stroke = Keystroke::parse(key).map_err(|_| "is not a key")?;
+    if !stroke.modifiers.platform && !stroke.modifiers.control {
+        return Err("needs cmd or ctrl"); // anything else is typing
+    }
+    let key = stroke.unparse();
+    if RESERVED.contains(&key.as_str()) { Err("belongs to genie") } else { Ok(key) }
+}
+
+/// `cmd-shift-s` as menus write it.
+pub(super) fn symbols(key: &str) -> String {
+    let Ok(stroke) = Keystroke::parse(key) else { return key.to_string() };
+    let m = stroke.modifiers;
+    let mut text: String = [(m.control, '⌃'), (m.alt, '⌥'), (m.shift, '⇧'), (m.platform, '⌘')]
+        .iter()
+        .filter_map(|(held, symbol)| held.then_some(*symbol))
+        .collect();
+    text += &match stroke.key.as_str() {
+        "backspace" => "⌫".into(),
+        "enter" => "↵".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        other => other.to_uppercase(),
+    };
+    text
+}
+
+/// What is wrong with an extension's own keys, whatever else is installed.
+pub fn key_problems(extension: &Extension) -> Vec<String> {
+    let commands = extension.commands.iter().filter_map(|c| c.key.as_ref());
+    let actions = extension.actions.iter().filter_map(|a| a.key.as_ref());
+    let mut problems: Vec<String> = commands
+        .chain(actions)
+        .map(|key| (key, usable(key)))
+        .chain(extension.keys.iter().map(|k| (&k.key, usable_in_view(&k.key))))
+        .filter_map(|(key, usable)| Some(format!("key `{key}` {}", usable.err()?)))
+        .collect();
+    let mut always = BTreeSet::new();
+    for key in &extension.keys {
+        let Ok(stroke) = usable_in_view(&key.key) else { continue };
+        if always.contains(&stroke) {
+            problems.push(format!("key `{}` for “{}” is never reached: an earlier one in `keys` always takes it", key.key, key.title));
+        } else if !key.conditional() {
+            always.insert(stroke);
+        }
+    }
+    problems
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,12 +103,16 @@ pub(super) enum Builtin {
     Extension,
     Command,
     Ask,
+    Terminal,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Does {
     Builtin(Builtin),
     Extension { name: String, index: usize },
+    /// A shortcut of the view in front, and what was selected in it.
+    Key { name: String, index: usize, item: Option<Box<Item>> },
+    Command { name: String, index: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -61,6 +120,8 @@ pub(super) struct Choice {
     pub title: String,
     /// Where it comes from, when not from genie itself.
     pub from: String,
+    /// Runs it from here without the menu.
+    pub key: Option<String>,
     pub does: Does,
 }
 
@@ -159,6 +220,7 @@ fn title_of(action: Builtin, item: &Item) -> &'static str {
         Builtin::CopyUrl => "Copy link",
         Builtin::Command => "Run",
         Builtin::Ask => "Ask Claude about this",
+        Builtin::Terminal => "Type in terminal",
     }
 }
 
@@ -253,7 +315,7 @@ impl Genie {
                     icon: symbol("›"),
                     title: command.title.clone(),
                     subtitle: extension.title.clone(),
-                    accessory: command.key.clone().unwrap_or_else(|| "Command".into()),
+                    accessory: command.key.as_deref().map(symbols).unwrap_or_else(|| "Command".into()),
                     ..Default::default()
                 });
             }
@@ -287,6 +349,7 @@ impl Genie {
                     let choice = Choice {
                         title: action.title.clone(),
                         from: extension.title.clone(),
+                        key: action.key.as_deref().and_then(|k| usable(k).ok()),
                         does: Does::Extension { name: name.clone(), index },
                     };
                     if *name == item.source { own.push(choice) } else { others.push(choice) }
@@ -296,6 +359,7 @@ impl Genie {
         let mut genies = builtins(item).into_iter().map(|b| Choice {
             title: title_of(b, item).into(),
             from: String::new(),
+            key: None,
             does: Does::Builtin(b),
         });
         // Asking Claude is always possible, but never a surprise.
@@ -346,12 +410,21 @@ impl Genie {
                 self.with(&name, cx, |e| e.run_action(index, &item, Origin::User));
                 return;
             }
+            Does::Key { name, index, item } => {
+                self.with(&name, cx, |e| e.run_key(index, item.as_deref()));
+                return;
+            }
+            Does::Command { name, index } => {
+                self.with(&name, cx, |e| e.run_command(index, None, Origin::User));
+                return;
+            }
             Does::Builtin(builtin) => builtin,
         };
         match builtin {
             Builtin::Extension => return self.activate(&item.value, cx),
             Builtin::Command => return self.run_named(&item.value, cx),
             Builtin::Ask => return self.attach(item, cx),
+            Builtin::Terminal => return self.toggle_terminal(cx),
             Builtin::Open => system::open_file(&item.value),
             Builtin::OpenUrl => {
                 let url = if item.url.is_empty() { &item.value } else { &item.url };
@@ -378,15 +451,22 @@ impl Genie {
         self.view.as_ref()?.list()?.0.get(self.selected).cloned()
     }
 
-    /// `cmd-k`: for the selected item, or else the text selected elsewhere.
+    /// `cmd-k`: for the selected item, or else the text selected elsewhere,
+    /// along with the shortcuts of the view in front.
     pub(super) fn toggle_menu(&mut self, cx: &mut Context<Self>) {
         if self.platform.menu.take().is_none() {
             let item = self
                 .selected_item()
                 .filter(|item| !item.kind.is_empty())
                 .or_else(|| self.platform.selection.as_deref().map(selection_item));
-            if let Some(item) = item {
-                self.open_menu(item);
+            let item = item.unwrap_or_else(|| Item {
+                title: self.current().map(|e| e.title.clone()).unwrap_or_default(),
+                ..Default::default()
+            });
+            match self.offered(&item) {
+                Ok(choices) if choices.is_empty() => {}
+                Ok(choices) => self.platform.menu = Some(Menu { item, choices, selected: 0 }),
+                Err(error) => self.fault = Some(error),
             }
         }
         cx.notify();
@@ -505,45 +585,157 @@ impl Genie {
         }
     }
 
-    /// Work out who gets which key. The first extension by name wins, and the
-    /// rest are reported rather than silently ignored.
+    /// Work out who gets which key among those that work in the same place.
+    /// The first extension by name wins, and the rest are reported rather
+    /// than silently ignored. The same key in two different places is fine:
+    /// `shortcut` goes by what is in front.
     fn assign_keys(&mut self) {
         let platform = &mut self.platform;
         platform.keys.clear();
         platform.key_problems.clear();
+        let mut on_items: Vec<(String, &String, &Vec<String>)> = vec![];
         for (name, extension) in &self.extensions {
+            let mut report = |problem: String| platform.key_problems.push(format!("{name}.lua: {problem}"));
+            key_problems(extension).into_iter().for_each(&mut report);
             for (index, command) in extension.commands.iter().enumerate() {
                 let Some(key) = &command.key else { continue };
-                let problem = match Keystroke::parse(key) {
-                    Err(_) => Some("is not a key".to_string()),
-                    Ok(k) if !k.modifiers.platform && !k.modifiers.control => {
-                        Some("needs cmd or ctrl".into())
+                let Ok(stroke) = usable(key) else { continue };
+                match platform.keys.get(&stroke) {
+                    Some((owner, _)) => report(format!("key `{key}` is already used by {owner}.lua")),
+                    None => {
+                        platform.keys.insert(stroke, (name.clone(), index));
                     }
-                    Ok(k) if RESERVED.contains(&k.unparse().as_str()) => {
-                        Some("belongs to genie".into())
-                    }
-                    Ok(k) => match platform.keys.entry(k.unparse()) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert((name.clone(), index));
-                            None
-                        }
-                        std::collections::btree_map::Entry::Occupied(slot) => {
-                            Some(format!("is already used by {}.lua", slot.get().0))
-                        }
-                    },
-                };
-                if let Some(problem) = problem {
-                    platform.key_problems.push(format!("{name}.lua: key `{key}` {problem}"));
                 }
+            }
+            for action in &extension.actions {
+                let Some(key) = &action.key else { continue };
+                let Ok(stroke) = usable(key) else { continue };
+                let taken = on_items.iter().find_map(|(other, owner, kinds)| {
+                    let kind = action.kinds.iter().find(|k| kinds.contains(k))?;
+                    (*other == stroke).then_some((owner, kind))
+                });
+                if let Some((owner, kind)) = taken {
+                    report(format!("key `{key}` for `{kind}` items is already used by {owner}.lua"));
+                }
+                on_items.push((stroke, name, &action.kinds));
             }
         }
     }
 
-    pub(super) fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if let Some((name, index)) = self.platform.keys.get(&event.keystroke.unparse()).cloned() {
-            cx.stop_propagation();
-            self.with(&name, cx, |e| e.run_command(index, None, Origin::User));
+    /// The shortcuts of the view in front that apply now. Views behind it,
+    /// widgets and drawings in the conversation have none.
+    fn view_keys(&self) -> Result<Vec<Choice>, String> {
+        let covered = self.palette().is_some();
+        let Some(name) = self.front().filter(|_| !covered) else { return Ok(vec![]) };
+        let extension = &self.extensions[&name];
+        if extension.keys.is_empty() {
+            return Ok(vec![]);
         }
+        let item = self.selected_item();
+        let mut found: Vec<Choice> = vec![];
+        for (index, key) in extension.keys.iter().enumerate() {
+            let Ok(stroke) = usable_in_view(&key.key) else { continue };
+            // The first that applies has the key.
+            if found.iter().any(|c| c.key.as_ref() == Some(&stroke)) {
+                continue;
+            }
+            if extension.key_applies(index, item.as_ref()).map_err(|e| format!("{name}.lua: {e}"))? {
+                found.push(Choice {
+                    title: key.title.clone(),
+                    from: extension.title.clone(),
+                    key: Some(stroke),
+                    does: Does::Key { name: name.clone(), index, item: item.clone().map(Box::new) },
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Tells the text input which of `ARROWS` to leave to the view in front.
+    pub(super) fn arrows_context(&self) -> String {
+        let keys = self.view_keys().unwrap_or_default();
+        let wanted = ARROWS.iter().filter(|a| keys.iter().any(|c| c.key.as_deref() == Some(**a)));
+        wanted.fold("Genie".to_string(), |all, arrow| all + " view-has-" + arrow)
+    }
+
+    /// Everything on offer for an item and the view in front. Each key
+    /// appears once: the view has first claim, then the item's actions in
+    /// their usual order.
+    fn offered(&self, item: &Item) -> Result<Vec<Choice>, String> {
+        let view = self.view_keys()?;
+        let mut taken: BTreeSet<String> = view.iter().filter_map(|c| c.key.clone()).collect();
+        let mut all = self.choices(item);
+        for choice in &mut all {
+            if choice.key.as_ref().is_some_and(|k| !taken.insert(k.clone())) {
+                choice.key = None;
+            }
+        }
+        all.extend(view);
+        Ok(all)
+    }
+
+    /// The shortcuts to show under the results: the view's, then the
+    /// selected item's. The menu shows its own.
+    pub(super) fn shown_keys(&self) -> Vec<(Choice, Item)> {
+        if self.platform.menu.is_some() {
+            return vec![];
+        }
+        let item = self.selected_item().unwrap_or_default();
+        // A failing `when` is reported when a key is pressed.
+        let offered = self.offered(&item).unwrap_or_default();
+        let (view, rest): (Vec<_>, Vec<_>) = offered
+            .into_iter()
+            .filter(|c| c.key.is_some())
+            .partition(|c| matches!(c.does, Does::Key { .. }));
+        let typing = self.typing_in_terminal();
+        let terminal = self.terminal_key().map(|title| Choice {
+            title: title.into(),
+            from: String::new(),
+            key: Some("cmd-t".into()),
+            does: Does::Builtin(Builtin::Terminal),
+        });
+        terminal
+            .into_iter()
+            .chain(view)
+            .chain(rest)
+            // The rest go to the terminal meanwhile.
+            .filter(|c| !typing || c.key.as_ref().is_some_and(|k| k.contains("cmd")))
+            .map(|c| (c, item.clone()))
+            .collect()
+    }
+
+    /// What a key does here and now, narrowest first: the open menu, the view
+    /// in front, the selected item, then commands, which work everywhere.
+    fn shortcut(&self, key: &str) -> Result<Option<(Does, Item)>, String> {
+        let wanted = |c: &Choice| c.key.as_deref() == Some(key);
+        let found = match &self.platform.menu {
+            // What it lists was settled when it opened.
+            Some(menu) => menu.choices.iter().find(|c| wanted(c)).map(|c| (c.does.clone(), menu.item.clone())),
+            None => {
+                let item = self.selected_item().unwrap_or_default();
+                self.offered(&item)?.into_iter().find(wanted).map(|c| (c.does, item))
+            }
+        };
+        Ok(found.or_else(|| {
+            let (name, index) = self.platform.keys.get(key)?.clone();
+            Some((Does::Command { name, index }, Item::default()))
+        }))
+    }
+
+    pub(super) fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if !modifiers.platform && !modifiers.control {
+            return; // typing
+        }
+        match self.shortcut(&event.keystroke.unparse()) {
+            Ok(None) => return,
+            // Holding a key down must not merge, close or delete again.
+            Ok(Some(_)) if event.is_held => {}
+            Ok(Some((does, item))) => self.perform(does, item, cx),
+            Err(error) => self.fault = Some(error),
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     // ---- events, watches, saved state -----------------------------------
@@ -660,7 +852,8 @@ impl Genie {
             self.platform.preview = None;
         }
         if let Some(menu) = &self.platform.menu
-            && menu.choices.iter().any(|c| matches!(&c.does, Does::Extension { name: n, .. } if n == name))
+            && menu.choices.iter().any(|c| matches!(&c.does,
+                Does::Extension { name: n, .. } | Does::Key { name: n, .. } if n == name))
         {
             self.platform.menu = None; // its indexes may have moved
         }
@@ -742,7 +935,18 @@ impl Genie {
     fn tools(&self) -> Value {
         let mut tools = vec![];
         let mut sources = vec![];
+        let mut keys = vec![];
         for (name, e) in &self.extensions {
+            let mut key = |key: &str, title: &str, works: Value| {
+                keys.push(json!({ "key": key, "does": title, "extension": name, "works": works }))
+            };
+            for c in &e.commands {
+                c.key.iter().for_each(|k| key(k, &c.title, json!("everywhere")));
+            }
+            for a in &e.actions {
+                a.key.iter().for_each(|k| key(k, &a.title, json!({ "selected": a.kinds })));
+            }
+            e.keys.iter().for_each(|k| key(&k.key, &k.title, json!("in its view")));
             for c in &e.commands {
                 if let Some(tool) = &c.tool {
                     tools.push(json!({ "name": format!("{name}/{}", c.name), "does": tool }));
@@ -759,7 +963,7 @@ impl Genie {
                 sources.push(json!({ "name": name, "title": e.title }));
             }
         }
-        json!({ "tools": tools, "sources": sources })
+        json!({ "tools": tools, "sources": sources, "keys": keys })
     }
 
     fn call_tool(
@@ -851,7 +1055,11 @@ impl Genie {
         if !extension.has_view {
             return Err("that extension has no view".into());
         }
-        self.platform.inline.insert(name.into(), Rc::new(extension.view()?));
+        let view = extension.view()?;
+        if !view.terminals().is_empty() {
+            return Err("a view with a terminal cannot be shown in the conversation; open it instead".into());
+        }
+        self.platform.inline.insert(name.into(), Rc::new(view));
         let since = self.messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
         if !self.messages[since..].iter().any(|m| m.role == Role::View && m.text == name) {
             self.say(Role::View, name.to_string());
@@ -966,7 +1174,7 @@ impl Render for Float {
                         div().text_color(theme::red()).child(fault.clone()).into_any_element()
                     }
                     Some(WidgetState { view: Some(view), .. }) => {
-                        genie.draw_node(view, &mut Scope::new(&name), cx)
+                        genie.draw_tree(view, &mut Scope::new(&name), cx)
                     }
                     _ => div().into_any_element(),
                 };

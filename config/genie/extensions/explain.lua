@@ -138,6 +138,7 @@ local function build(state, id)
       return
     end
     genie.db.exec("delete from questions where explainer = ?", id)
+    genie.db.exec("delete from removed where explainer = ?", id)
     genie.db.exec("update explainers set status = 'ready', title = ?, doc = ?, session = ?, stop = 0 where id = ?",
       tostring(doc.title or row.topic), text, out.session_id, id)
     genie.notify("Ready: " .. tostring(doc.title or row.topic))
@@ -145,7 +146,7 @@ local function build(state, id)
 end
 
 local function show(state, id)
-  state.open, state.q = id, nil
+  state.open, state.q, state.sure = id, nil, nil
   state.query = ""
   genie.set_input("")
 end
@@ -184,6 +185,24 @@ local function current(state)
   return state.open and genie.db.query("select * from explainers where id = ?", state.open)[1] or nil
 end
 
+-- Pages taken out of an explainer. They are only hidden, so they can be put back.
+local function removed(id)
+  local out, count = {}, 0
+  for _, r in genie.db.query("select stop from removed where explainer = ?", id) do
+    out[r.stop] = true
+    count += 1
+  end
+  return out, count
+end
+
+local function delete(state, id)
+  genie.db.exec("delete from questions where explainer = ?", id)
+  genie.db.exec("delete from removed where explainer = ?", id)
+  genie.db.exec("delete from explainers where id = ?", id)
+  if state.open == id then state.open = nil end
+  state.sure = nil
+end
+
 -- Every page in reading order: the overview, each stop, the wrap-up and the sources, with
 -- the questions asked on a page following it as pages of their own.
 local function pages(state, row, doc)
@@ -192,10 +211,10 @@ local function pages(state, row, doc)
     asked[q.stop] = asked[q.stop] or {}
     table.insert(asked[q.stop], q.id)
   end
-  local out, at = {}, 1
+  local out, at, gone = {}, 1, removed(row.id)
   for stop = 0, #doc.stops + 2 do
     local sources = stop == #doc.stops + 2
-    if not sources or #(doc.sources or {}) + #(doc.gaps or {}) > 0 then
+    if not gone[stop] and (not sources or #(doc.sources or {}) + #(doc.gaps or {}) > 0) then
       table.insert(out, { stop = stop })
       if stop == row.stop then at = #out end
       for _, q in asked[stop] or {} do
@@ -208,7 +227,7 @@ local function pages(state, row, doc)
 end
 
 local function go(state, row, page)
-  state.q = page.q
+  state.q, state.sure = page.q, nil
   genie.db.exec("update explainers set stop = ? where id = ?", page.stop, row.id)
 end
 
@@ -218,6 +237,18 @@ local function lost(state, key, started)
 end
 
 local function list_of(value) return type(value) == "table" and value or {} end
+
+-- Deleting cannot be undone, so it takes a second click.
+local function delete_button(state, row)
+  if state.sure ~= row.id then
+    return ui.button { "Delete explainer", on_click = function(state) state.sure = row.id end }
+  end
+  return ui.row { gap = 8,
+    ui.text { "Delete it for good?", color = "red", size = 12 },
+    ui.button { "Delete", on_click = function(state) delete(state, row.id) end },
+    ui.button { "Keep", on_click = function(state) state.sure = nil end },
+  }
+end
 
 local function bullets(title, values, ordered)
   local lines = {}
@@ -285,18 +316,29 @@ local function beside(left, right)
   return left or right
 end
 
-local function overview(doc, row, out)
+local function overview(state, doc, row, out)
   table.insert(out, ui.text { tostring(doc.headline or ""), size = 16 })
   local stops = { title = "The tour", gap = 4 }
+  local gone, count = removed(row.id)
+  local shown = 0
   for i, stop in doc.stops do
-    table.insert(stops, ui.button { i .. ".  " .. tostring(stop.title), on_click = function(state)
-      go(state, row, { stop = i })
-    end })
+    if not gone[i] then
+      shown += 1
+      table.insert(stops, ui.button { shown .. ".  " .. tostring(stop.title), on_click = function(state)
+        go(state, row, { stop = i })
+      end })
+    end
   end
   local terms = {}
   for _, t in list_of(doc.glossary) do table.insert(terms, { tostring(t.term), tostring(t.meaning) }) end
   table.insert(out, beside(ui.card(stops),
     #terms > 0 and ui.card { title = "Words you'll meet", ui.facts { rows = terms } }))
+  table.insert(out, ui.row { gap = 8,
+    count > 0 and ui.button { "Put back " .. count .. (count == 1 and " removed page" or " removed pages"), on_click = function()
+      genie.db.exec("delete from removed where explainer = ?", row.id)
+    end } or false,
+    delete_button(state, row),
+  })
 end
 
 local function stop_page(stop, out)
@@ -346,7 +388,7 @@ end
 local LAYOUT = { width = 1000, height = "fit" }
 
 local function reading(state, row)
-  local back = ui.button { "‹ All", on_click = function(state) state.open = nil end }
+  local back = ui.button { "‹ All ⌘L", on_click = function(state) state.open = nil end }
   if row.status ~= "ready" then
     local failed = row.status == "failed"
     local stopped = not failed and lost(state, "e" .. row.id, row.started)
@@ -361,7 +403,10 @@ local function reading(state, row)
     return ui.column { gap = 12,
       ui.row { back, ui.text { row.topic, bold = true, size = 16 } },
       ui.text { failed and (row.error or "It failed.") or "This stopped before it finished.", color = "red" },
-      ui.button { "Try again", on_click = function(state) build(state, row.id) end },
+      ui.row { gap = 8,
+        ui.button { "Try again ⌘R", on_click = function(state) build(state, row.id) end },
+        delete_button(state, row),
+      },
     }, LAYOUT
   end
 
@@ -374,7 +419,14 @@ local function reading(state, row)
   if page.stop == 0 then
     title, where = row.title, "Overview"
   elseif stop then
-    title, where = tostring(stop.title), row.title .. " · " .. page.stop .. " of " .. #doc.stops
+    local gone, number, total = removed(row.id), 0, 0
+    for i in doc.stops do
+      if not gone[i] then
+        total += 1
+        if i <= page.stop then number += 1 end
+      end
+    end
+    title, where = tostring(stop.title), row.title .. " · " .. number .. " of " .. total
   elseif page.stop == #doc.stops + 1 then
     title, where = "Where to go from here", row.title .. " · wrap-up"
   else
@@ -385,9 +437,22 @@ local function reading(state, row)
   local out = { gap = 12,
     ui.row { gap = 8,
       back,
-      at > 1 and ui.button { "‹ Previous", on_click = function(state) go(state, row, all[at - 1]) end } or false,
-      at < #all and ui.button { at == 1 and "Start ›" or "Next ›", on_click = function(state) go(state, row, all[at + 1]) end }
+      at > 1 and ui.button { "‹ Previous ⌘[", on_click = function(state) go(state, row, all[at - 1]) end } or false,
+      at < #all and ui.button { at == 1 and "Start › ⌘]" or "Next › ⌘]", on_click = function(state) go(state, row, all[at + 1]) end }
         or ui.button { "Back to the start", on_click = function(state) go(state, row, all[1]) end },
+      page.stop > 0 and not q and ui.button { "Remove page", on_click = function(state)
+        -- Its questions go with it, so step past them too.
+        local to = all[at - 1]
+        for i = #all, at + 1, -1 do
+          if all[i].stop ~= page.stop then to = all[i] end
+        end
+        genie.db.exec("insert or ignore into removed (explainer, stop) values (?, ?)", row.id, page.stop)
+        go(state, row, to)
+      end } or false,
+      q and ui.button { "Delete question", on_click = function(state)
+        genie.db.exec("delete from questions where id = ?", q.id)
+        go(state, row, all[at - 1])
+      end } or false,
       ui.text { where, color = "muted", size = 12 },
     },
     ui.text { title, bold = true, size = q and 16 or 20 },
@@ -395,7 +460,7 @@ local function reading(state, row)
   if q then
     table.insert(out, answer(state, q))
   elseif page.stop == 0 then
-    overview(doc, row, out)
+    overview(state, doc, row, out)
   elseif stop then
     stop_page(stop, out)
   elseif page.stop == #doc.stops + 1 then
@@ -404,6 +469,33 @@ local function reading(state, row)
     sources_page(doc, out)
   end
   return ui.column(out), LAYOUT
+end
+
+-- The explainer being read and the page `step` away from this one; nil where there is none.
+local function neighbour(state, step)
+  local row = current(state)
+  if not row or row.status ~= "ready" then return nil end
+  local all, at = pages(state, row, genie.json(row.doc))
+  return row, all[at + step]
+end
+
+local function turn_key(key, title, step)
+  return { key = key, title = title,
+    when = function(state)
+      local _, page = neighbour(state, step)
+      return page ~= nil
+    end,
+    run = function(state)
+      local row, page = neighbour(state, step)
+      if page then go(state, row, page) end
+    end }
+end
+
+-- The open explainer, if it failed or was cut off and can be started again.
+local function retryable(state)
+  local row = current(state)
+  if not row or row.status == "ready" then return nil end
+  return (row.status == "failed" or lost(state, "e" .. row.id, row.started)) and row or nil
 end
 
 local function library(state)
@@ -429,7 +521,7 @@ local function library(state)
     return ui.column { gap = 8,
       ui.text { "What should Claude explain?", bold = true, size = 16 },
       ui.text { "Type a topic, a question, a path or a link, and press enter.", color = "muted" },
-      ui.text { "Or select a file, link or pull request in search, press cmd-k and choose Explain.", color = "muted" },
+      ui.text { "Or select a file, link or pull request in search, press ⌘E.", color = "muted" },
     }
   end
   return ui.list { items = items, on_select = function(state, id)
@@ -454,12 +546,26 @@ return {
         id integer primary key, explainer integer not null, stop integer not null, question text not null,
         answer text, status text not null, asked integer not null);
       create index questions_at on questions (explainer, stop)]],
+    "create table removed (explainer integer not null, stop integer not null, primary key (explainer, stop))",
   },
   view = function(state)
     local row = current(state)
     if row then return reading(state, row) end
     return library(state)
   end,
+  keys = {
+    turn_key("cmd-[", "Previous", -1),
+    turn_key("cmd-]", "Next", 1),
+    { key = "cmd-l", title = "All explainers",
+      when = function(state) return current(state) ~= nil end,
+      run = function(state) state.open = nil end },
+    { key = "cmd-r", title = "Try again",
+      when = function(state) return retryable(state) ~= nil end,
+      run = function(state)
+        local row = retryable(state)
+        if row then build(state, row.id) end
+      end },
+  },
   input = {
     label = "Explain",
     icon = "❖",
@@ -498,10 +604,7 @@ return {
       return true
     end,
     on_arrow = function(state, way)
-      local row = current(state)
-      if not row or row.status ~= "ready" then return end
-      local all, at = pages(state, row, genie.json(row.doc))
-      local page = all[way == "left" and at - 1 or at + 1]
+      local row, page = neighbour(state, way == "left" and -1 or 1)
       if page then go(state, row, page) end
     end,
     context = function(state)
@@ -537,12 +640,9 @@ return {
       genie.open_extension("explain")
     end },
     { name = "delete", title = "Delete explainer", kinds = { "explainer" }, run = function(state, item)
-      local id = tonumber(item.id)
-      genie.db.exec("delete from questions where explainer = ?", id)
-      genie.db.exec("delete from explainers where id = ?", id)
-      if state.open == id then state.open = nil end
+      delete(state, tonumber(item.id))
     end },
-    { name = "explain", title = "Explain", kinds = { "file", "url", "text", "pr", "issue" }, run = function(state, item)
+    { name = "explain", title = "Explain", key = "cmd-e", kinds = { "file", "url", "text", "pr", "issue" }, run = function(state, item)
       local value = tostring(item.value or item.id)
       local topic, subject, dir = item.title or value, value, nil
       if item.kind == "file" then
@@ -558,7 +658,7 @@ return {
     end },
   },
   commands = {
-    { name = "explain", title = "Explain something",
+    { name = "explain", title = "Explain something", key = "cmd-shift-e",
       tool = "Starts writing a guided explainer in the background and opens it. Uses a Claude run, so only when the person asks for one. arg: the subject",
       run = function(state, arg)
       arg = trim(arg)

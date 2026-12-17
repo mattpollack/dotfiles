@@ -10,5 +10,6 @@ local function node(kind, key)
 end
 node("column") node("row") node("divider") node("list")
 node("icon") node("text") node("button")
+node("terminal")
 node("card") node("grid") node("stat") node("chart") node("table") node("facts")
 node("badge") node("progress") node("timeline") node("markdown")

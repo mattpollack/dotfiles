@@ -209,6 +209,9 @@ pub fn draw(source: &str) -> Result<(Node, Layout), String> {
     if node.has_code() {
         return Err("a drawing cannot use on_click or on_select; give a button `ask`, and list items a `kind` or `url`".into());
     }
+    if !node.terminals().is_empty() {
+        return Err("a drawing cannot hold a terminal; only an extension can".into());
+    }
     if node.is_blank() {
         return Err("it drew nothing; return a ui element".into());
     }

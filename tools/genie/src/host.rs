@@ -18,7 +18,7 @@ use crate::db::{self, Db};
 use crate::layout::Layout;
 use crate::{
     node::{self, Item, Node},
-    paths,
+    paths, terminal,
 };
 
 const BUDGET: Duration = Duration::from_millis(250);
@@ -36,6 +36,22 @@ pub struct Run {
     pub max_lines: usize,
     /// Who asked; the callback acts for them too.
     pub origin: Origin,
+    /// It is for a terminal, rather than for its output.
+    pub job: Option<Job>,
+}
+
+/// What to do with a terminal that needs the person's approval, as running
+/// its program would.
+pub enum Job {
+    Start { id: String, cwd: Option<String> },
+    Send { id: String, text: String },
+}
+
+/// And what does not.
+pub enum TerminalDo {
+    Stop(String),
+    Select(String),
+    Focus(String),
 }
 
 /// On whose behalf extension code runs, which limits what it may do.
@@ -54,6 +70,9 @@ impl Origin {
         use Effect::*;
         match self {
             Origin::User => Ok(()),
+            Origin::Background | Origin::Tool(_) if matches!(effect, Terminal(_) | self::Effect::Run(self::Run { job: Some(_), .. })) => {
+                Err("terminals can only be started, typed into or stopped by a key or click")
+            }
             Origin::Background if matches!(effect, Run(_) | Cancel(_) | Notify(_) | Remove) => Ok(()),
             Origin::Background => Err("background code may only use genie.run, genie.cancel, \
                 genie.notify and genie.remove; anything else needs a key or click"),
@@ -101,8 +120,25 @@ pub struct Action {
     pub name: String,
     pub title: String,
     pub kinds: Vec<String>,
+    /// Runs it on the selected item, when that is of one of these kinds.
+    pub key: Option<String>,
     pub tool: Option<String>,
     run: Function,
+}
+
+/// A shortcut that works only while this extension's view is in front.
+#[derive(Debug)]
+pub struct Key {
+    pub key: String,
+    pub title: String,
+    when: Option<Function>,
+    run: Function,
+}
+
+impl Key {
+    pub fn conditional(&self) -> bool {
+        self.when.is_some()
+    }
 }
 
 #[derive(Debug)]
@@ -133,7 +169,7 @@ pub fn covers(kinds: &[String], kind: &str) -> bool {
     !kind.is_empty() && kinds.iter().any(|k| k == kind || k == "*")
 }
 
-pub const EVENTS: &[&str] = &["shown", "hidden", "app_changed", "claude_done"];
+pub const EVENTS: &[&str] = &["shown", "hidden", "app_changed", "claude_done", "terminal_ended"];
 const MIN_WATCH: f64 = 15.;
 
 /// A small view that stays on screen in every mode.
@@ -141,15 +177,19 @@ const MIN_WATCH: f64 = 15.;
 pub struct Widget {
     pub place: Place,
     pub every: Option<Duration>,
+    /// For `top`: how tall it may get before it scrolls.
+    pub height: f32,
     view: Function,
     refresh: Option<Function>,
 }
 
 const MIN_EVERY: f64 = 1.;
+pub const TOP_HEIGHT: f32 = 150.;
 
 pub enum Effect {
     Run(Run),
     Cancel(String),
+    Terminal(TerminalDo),
     OpenExtension(String),
     SetMode { ai: bool },
     /// Ask every source about this text; `genie.results()` then has them.
@@ -197,6 +237,7 @@ pub fn set_installed(extensions: Vec<(String, String)>) {
 }
 
 struct Shared {
+    name: String,
     deadline: Cell<Instant>,
     in_handler: Cell<bool>,
     origin: Cell<Origin>,
@@ -247,6 +288,8 @@ pub struct Extension {
     pub is_mode: bool,
     /// Shrink the window to the input when the view is blank.
     pub collapse: bool,
+    /// Let what it draws move, rather than jump.
+    pub animate: bool,
     /// False for an extension that is only a widget.
     pub has_view: bool,
     /// Shown inside the conversation rather than opened.
@@ -255,6 +298,7 @@ pub struct Extension {
     pub finds: Option<Source>,
     pub actions: Vec<Action>,
     pub commands: Vec<Command>,
+    pub keys: Vec<Key>,
     pub preview: Option<Preview>,
     pub watch: Option<Watch>,
     events: HashMap<String, Function>,
@@ -306,6 +350,72 @@ pub fn may_open(target: &str) -> bool {
             && Path::new(target).parent().is_some_and(|p| app_dirs().iter().any(|d| d == p)))
 }
 
+fn terminal_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<Table> {
+    let api = lua.create_table()?;
+    let run = |argv, job, origin| {
+        Effect::Run(Run { argv, callback: None, latest: None, max_lines: 0, origin, job: Some(job) })
+    };
+    let s = shared.clone();
+    api.set(
+        "start",
+        lua.create_function(move |_, (id, argv, options): (String, Option<Vec<String>>, Option<Table>)| {
+            let argv = argv.unwrap_or_else(terminal::shell);
+            if argv.first().is_none_or(|p| p.is_empty()) {
+                return Err(mlua::Error::runtime("genie.terminal.start needs an id and { program, args... }"));
+            }
+            let cwd = options.map(|o| o.get::<Option<String>>("cwd")).transpose()?.flatten();
+            if cwd.as_ref().is_some_and(|c| !c.starts_with('/')) {
+                return Err(mlua::Error::runtime("genie.terminal.start: `cwd` must be a full path; see genie.home"));
+            }
+            s.push(run(argv, Job::Start { id, cwd }, s.origin.get()))
+        })?,
+    )?;
+    let s = shared.clone();
+    api.set(
+        "send",
+        lua.create_function(move |_, (id, text): (String, String)| {
+            // The program it would be typed into is what needs approval.
+            let argv = terminal::get(&s.name, &id).map(|t| t.argv.clone());
+            let argv = argv.ok_or_else(|| mlua::Error::runtime(format!("there is no terminal `{id}`; start it first")))?;
+            s.push(run(argv, Job::Send { id, text }, s.origin.get()))
+        })?,
+    )?;
+    let simple: [(&str, fn(String) -> TerminalDo); 3] =
+        [("stop", TerminalDo::Stop), ("select", TerminalDo::Select), ("focus", TerminalDo::Focus)];
+    for (name, make) in simple {
+        let s = shared.clone();
+        api.set(name, lua.create_function(move |_, id: String| s.push(Effect::Terminal(make(id))))?)?;
+    }
+    let s = shared.clone();
+    api.set(
+        "list",
+        lua.create_function(move |lua, ()| {
+            let out = lua.create_table()?;
+            let current = terminal::current(&s.name);
+            for terminal in terminal::all(&s.name) {
+                let row = lua.create_table()?;
+                row.set("id", terminal.id.as_str())?;
+                row.set("title", terminal.title())?;
+                row.set("running", terminal.running())?;
+                if let terminal::Status::Ended(code) = terminal.status() {
+                    row.set("code", code)?;
+                }
+                row.set("current", current.as_ref() == Some(&terminal.id))?;
+                out.push(row)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    let s = shared.clone();
+    api.set(
+        "read",
+        lua.create_function(move |_, (id, lines): (String, Option<usize>)| {
+            Ok(terminal::get(&s.name, &id).map(|t| t.text(lines.map(|l| l.clamp(1, 2_000)))))
+        })?,
+    )?;
+    Ok(api)
+}
+
 fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
     let api = lua.create_table()?;
     let s = shared.clone();
@@ -321,7 +431,7 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
             };
             let max_lines = max_lines.unwrap_or(MAX_LINES).min(MAX_LINES);
             let origin = s.origin.get();
-            s.push(Effect::Run(Run { argv, callback, latest, max_lines, origin }))
+            s.push(Effect::Run(Run { argv, callback, latest, max_lines, origin, job: None }))
         })?,
     )?;
     let s = shared.clone();
@@ -370,6 +480,7 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
         })?,
     )?;
     api.set("db", storage)?;
+    api.set("terminal", terminal_api(lua, shared)?)?;
     let s = shared.clone();
     api.set("close", lua.create_function(move |_, ()| s.push(Effect::Close))?)?;
     let s = shared.clone();
@@ -538,8 +649,17 @@ fn parse_widget(t: &Table) -> Result<Widget, String> {
     if every.is_some() && refresh.is_none() {
         return Err("widget.every needs widget.refresh".into());
     }
+    let height = t.get::<Option<f32>>("height").map_err(|e| bad("height", e))?;
+    if height.is_some() && place != Place::Top {
+        return Err("widget.height is only for place = \"top\"".into());
+    }
+    let height = height.unwrap_or(TOP_HEIGHT);
+    if !(60. ..=400.).contains(&height) {
+        return Err("widget.height must be from 60 to 400".into());
+    }
     Ok(Widget {
         place,
+        height,
         // Written so that NaN falls to the minimum too.
         every: every.map(|s| Duration::from_secs_f64(s.max(MIN_EVERY).min(86_400.))),
         view: t.get("view").map_err(|_| "a widget needs a `view` function")?,
@@ -567,6 +687,7 @@ impl Extension {
         storage: &db::Place,
     ) -> Result<Self, String> {
         let shared = Rc::new(Shared {
+            name: name.to_string(),
             deadline: Cell::new(Instant::now() + BUDGET),
             in_handler: Cell::new(false),
             origin: Cell::new(Origin::User),
@@ -637,6 +758,7 @@ impl Extension {
             uses_modules,
             is_mode,
             collapse,
+            animate: flag("animate", true)?,
             has_view,
             inline: flag("inline", false)?,
             widget,
@@ -652,6 +774,7 @@ impl Extension {
                     name: t.get("name")?,
                     title: t.get("title")?,
                     kinds: t.get("kinds")?,
+                    key: t.get("key")?,
                     tool: t.get("tool")?,
                     run: t.get("run")?,
                 })
@@ -662,6 +785,14 @@ impl Extension {
                     title: t.get("title")?,
                     key: t.get("key")?,
                     tool: t.get("tool")?,
+                    run: t.get("run")?,
+                })
+            })?,
+            keys: parts(&def, "keys", |t| {
+                Ok(Key {
+                    key: t.get("key")?,
+                    title: t.get("title")?,
+                    when: t.get("when")?,
                     run: t.get("run")?,
                 })
             })?,
@@ -682,6 +813,10 @@ impl Extension {
             state,
             shared,
         };
+        if !has_view && !ext.keys.is_empty() {
+            return Err("`keys` work while a `view` is in front, and there is none; \
+                give a command a `key` instead".into());
+        }
         for key in ["on_change", "on_submit", "on_arrow", "context"] {
             ext.input::<Function>(key)?;
         }
@@ -746,7 +881,13 @@ impl Extension {
         let view: Function =
             self.def.get("view").map_err(|_| "the extension needs a `view` function")?;
         let (node, layout): (Value, Value) = self.enter(false, || view.call(&self.state))?;
-        Ok((node::parse(node)?, Layout::parse(layout)?))
+        let node = node::parse(node)?;
+        let mut terminals = node.terminals();
+        terminals.sort();
+        if let Some(twice) = terminals.windows(2).find(|w| w[0] == w[1]) {
+            return Err(format!("ui.terminal: `{}` is shown twice; it can only be one size", twice[0]));
+        }
+        Ok((node, Layout::parse(layout)?))
     }
 
     /// What last ran did so unasked, so it should not rearrange anything.
@@ -761,6 +902,9 @@ impl Extension {
             return Err("widget: only the main `view` can return a layout; use `place` here".into());
         }
         let node = node::parse(node).map_err(|e| format!("widget: {e}"))?;
+        if !node.terminals().is_empty() {
+            return Err("widget: ui.terminal is only for the main `view`".into());
+        }
         match widget.place {
             Place::Top => {}
             Place::Float if node.list().is_some() => {
@@ -819,6 +963,21 @@ impl Extension {
         self.finish_tool(origin, || command.run.call((&self.state, arg)))
     }
 
+    /// Whether one of its view's shortcuts applies right now.
+    pub fn key_applies(&self, index: usize, item: Option<&Item>) -> Result<bool, String> {
+        let key = self.keys.get(index).ok_or("no such shortcut")?;
+        let Some(when) = &key.when else { return Ok(true) };
+        let item = || item.map(|i| i.to_lua(&self.lua)).transpose();
+        self.enter(false, || when.call((&self.state, item()?)))
+            .map_err(|e| format!("key `{}`: when: {e}", key.key))
+    }
+
+    pub fn run_key(&self, index: usize, item: Option<&Item>) -> Result<(), String> {
+        let key = self.keys.get(index).ok_or("no such shortcut")?;
+        let item = || item.map(|i| i.to_lua(&self.lua)).transpose();
+        self.finish_tool(Origin::User, || key.run.call((&self.state, item()?)))
+    }
+
     /// Text it returns is its reply: to Claude, or a notification for a person.
     fn finish_tool(
         &self,
@@ -850,8 +1009,8 @@ impl Extension {
         let node =
             node::parse(self.enter(false, || preview.view.call((&self.state, item.to_lua(&self.lua)?)))?)
                 .map_err(|e| format!("preview: {e}"))?;
-        if node.list().is_some() {
-            return Err("preview: ui.list is not allowed here".into());
+        if node.list().is_some() || !node.terminals().is_empty() {
+            return Err("preview: ui.list and ui.terminal are not allowed here".into());
         }
         Ok(node)
     }

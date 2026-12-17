@@ -96,20 +96,23 @@ local function encode(text)
   return (string.gsub(text, "[^%w%-_%.~]", function(c) return string.format("%%%02X", string.byte(c)) end))
 end
 
+-- set_input does not call on_change, so empty the results here too.
+local function clear(state)
+  state.query = ""
+  genie.set_input("")
+  genie.query("")
+end
+
 local function pick(state, id, item)
   if id == "ask" then
     genie.ask(state.query)
   elseif id == "web" then
     genie.open("https://www.google.com/search?q=" .. encode(state.query))
+    clear(state)
     genie.hide()
   else
     genie.act(item)
-    if item.kind == "tmux-session" then
-      -- set_input does not call on_change, so empty the results here too.
-      state.query = ""
-      genie.set_input("")
-      genie.query("")
-    end
+    clear(state)
   end
 end
 
@@ -121,6 +124,11 @@ return {
     filtered = true, -- mdfind matched these, and find_files ranked them
     on_query = find_files,
     items = function(state) return state.files end,
+  },
+  keys = {
+    { key = "cmd-g", title = "Search the web",
+      when = function(state) return state.query ~= "" end,
+      run = function(state) pick(state, "web") end },
   },
   input = {
     label = "Search",
@@ -140,6 +148,7 @@ return {
     end,
   },
   view = function(state)
-    return ui.list { items = results(state), on_select = pick }
+    -- Wide enough for a preview beside the list to hold about 98 columns of small text.
+    return ui.list { items = results(state), on_select = pick }, { width = 1100 }
   end,
 }

@@ -56,6 +56,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-enter", ForceSubmit, ctx),
         KeyBinding::new("tab", ToggleMode, ctx),
     ]);
+    // Left alone here, they go on to the shortcuts of the view in front.
+    cx.bind_keys(["cmd-left", "cmd-right", "cmd-up", "cmd-down"].map(|key| {
+        KeyBinding::new(key, gpui::NoAction {}, Some(&format!("view-has-{key} > TextInput")))
+    }));
 }
 
 const BLINK: Duration = Duration::from_millis(530);

@@ -104,7 +104,7 @@ fn line(from: gpui::Point<Pixels>, to: gpui::Point<Pixels>, dashed: bool, color:
 }
 
 /// Everything inside the axes.
-fn paint_plot(chart: &Chart, low: f64, high: f64, ticks: &[f64], bounds: Bounds<Pixels>, window: &mut Window) {
+fn paint_plot(chart: &Chart, low: f64, high: f64, ticks: &[f64], grown: f32, bounds: Bounds<Pixels>, window: &mut Window) {
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let slot = width / chart.labels.len() as f32;
     let y = |v: f64| bounds.origin.y + px(height * (1. - ((v - low) / (high - low)) as f32));
@@ -113,7 +113,10 @@ fn paint_plot(chart: &Chart, low: f64, high: f64, ticks: &[f64], bounds: Bounds<
         let color = if *tick == 0. { theme::faint() } else { theme::tint(theme::faint(), 0.35) };
         window.paint_quad(fill(Bounds::new(point(bounds.origin.x, y(*tick)), size(px(width), px(1.))), color));
     }
-    let spans = spans_of(chart);
+    let mut spans = spans_of(chart);
+    for (from, to) in spans.iter_mut().flatten().flatten() {
+        (*from, *to) = (*from * grown as f64, *to * grown as f64);
+    }
     if chart.kind == ChartKind::Column {
         // Side by side unless stacked, with a gap wherever bars touch.
         let side = if chart.stacked { 1 } else { chart.series.len() };
@@ -206,7 +209,7 @@ fn legend(chart: &Chart) -> Option<gpui::Div> {
     })
 }
 
-fn draw_plot(chart: &Chart, width: f32, id: usize) -> gpui::Div {
+fn draw_plot(chart: &Chart, width: f32, id: usize, length: Duration) -> gpui::Div {
     let spans = spans_of(chart);
     let ends = || spans.iter().flatten().flatten().flat_map(|(from, to)| [*from, *to]).chain(chart.target.iter().map(|t| t.0));
     let ticks = figure::ticks(ends().fold(0., f64::min), ends().fold(0., f64::max));
@@ -247,14 +250,15 @@ fn draw_plot(chart: &Chart, width: f32, id: usize) -> gpui::Div {
         .flex_1()
         .min_w_0()
         .h(theme::sz(chart.height))
-        .child(
+        .child(motion::follow("plot", 0., 1., length, move |grown| {
             canvas(
                 |_, _, _| {},
-                move |bounds, _, window, _| paint_plot(&drawn, low, high, &at_ticks, bounds, window),
+                move |bounds, _, window, _| paint_plot(&drawn, low, high, &at_ticks, grown, bounds, window),
             )
             .absolute()
-            .size_full(),
-        )
+            .size_full()
+            .into_any_element()
+        }))
         .children(labelled)
         .child(div().absolute().size_full().flex().children((0..count).map(|i| {
             div()
@@ -290,7 +294,7 @@ fn draw_plot(chart: &Chart, width: f32, id: usize) -> gpui::Div {
         .child(names)
 }
 
-fn draw_bars(chart: &Chart, id: usize) -> gpui::Div {
+fn draw_bars(chart: &Chart, id: usize, length: Duration) -> gpui::Div {
     let single = chart.series.len() == 1;
     let totals = |i: usize| chart.series.iter().filter_map(|s| s.values[i]).sum::<f64>();
     let most = match chart.stacked {
@@ -304,9 +308,19 @@ fn draw_bars(chart: &Chart, id: usize) -> gpui::Div {
             .whitespace_nowrap()
             .debug_selector(|| format!("value-{}", v.unwrap_or(0.)))
     };
-    let bar = |v: f64, color: Rgba, thick: f32| {
-        // Leaves the end of the row for the number.
-        div().flex_none().h(theme::sz(thick)).w(relative((v / most) as f32 * 0.84)).min_w(px(1.)).rounded_r(px(4.)).bg(color).debug_selector(|| format!("length-{v}"))
+    let bar = |name: usize, v: f64, color: Rgba, thick: f32, ends: bool| {
+        motion::follow(("bar", name), 0., (v / most) as f32, length, move |share| {
+            div()
+                .flex_none()
+                .h(theme::sz(thick))
+                // Leaves the end of the row for the number.
+                .w(relative(share * 0.84))
+                .min_w(px(1.))
+                .when(ends, |d| d.rounded_r(px(4.)))
+                .bg(color)
+                .debug_selector(|| format!("length-{v}"))
+                .into_any_element()
+        })
     };
     div().flex().flex_col().gap_1().children(chart.labels.iter().enumerate().map(|(i, label)| {
         let bars = if chart.stacked && !single {
@@ -314,7 +328,7 @@ fn draw_bars(chart: &Chart, id: usize) -> gpui::Div {
                 chart.series.iter().enumerate().filter_map(|(s, series)| {
                     let v = series.values[i].filter(|v| *v > 0.)?;
                     let ends = spans_above(&chart.series[s + 1..], i);
-                    Some(bar(v, series_color(series, s), 14.).when(!ends, |d| d.rounded_none()))
+                    Some(bar(s, v, series_color(series, s), 14., ends))
                 }),
             ).child(value(Some(totals(i))).ml_2()))
         } else {
@@ -323,7 +337,7 @@ fn draw_bars(chart: &Chart, id: usize) -> gpui::Div {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(bar(series.values[i].unwrap_or(0.), series_color(series, s), if single { 14. } else { 10. }))
+                    .child(bar(s, series.values[i].unwrap_or(0.), series_color(series, s), if single { 14. } else { 10. }, true))
                     .child(value(series.values[i]))
             }))
         };
@@ -436,6 +450,7 @@ fn draw_spans(spans: &Spans, id: impl Into<gpui::ElementId>) -> AnyElement {
 impl Genie {
     pub(super) fn draw_figure(&self, figure: &Figure, scope: &mut Scope, cx: &mut Context<Self>) -> AnyElement {
         let id = scope.next_id;
+        let length = if scope.moves || scope.compact && !self.still { motion::VALUE } else { Duration::ZERO };
         match figure {
             Figure::Stat { label, value, delta, good, trend } => div()
                 .flex_1()
@@ -497,7 +512,9 @@ impl Genie {
                             .h(theme::sz(6.))
                             .rounded_full()
                             .bg(theme::tint(color, 0.2))
-                            .child(div().h_full().w(relative(*value)).rounded_full().bg(color)),
+                            .child(motion::follow(("progress", if scope.compact { id } else { 0 }), 0., *value, length, move |value| {
+                                div().h_full().w(relative(value)).rounded_full().bg(color).into_any_element()
+                            })),
                     )
                     .child(note(format!("{:.0}%", value * 100.)))
                     .into_any_element()
@@ -521,9 +538,9 @@ impl Genie {
                 })
                 .children(legend(chart))
                 .child(match chart.kind {
-                    ChartKind::Bar => draw_bars(chart, id),
+                    ChartKind::Bar => draw_bars(chart, id, length),
                     ChartKind::Share => draw_share(chart, id),
-                    _ => draw_plot(chart, scope.width, id),
+                    _ => draw_plot(chart, scope.width, id, length),
                 })
                 .into_any_element(),
             Figure::Table { columns, rows } => {
@@ -532,13 +549,15 @@ impl Genie {
                     div()
                         .w(relative(widths[i].0))
                         .flex_none()
-                        .when(widths[i].1, |d| d.whitespace_nowrap())
+                        .flex()
                         .min_w_0()
                         .px_2()
                         .py_1()
                         .debug_selector(|| format!("cell-{text}"))
-                        .when(columns[i].1 && !rows.is_empty(), |d| d.text_right())
-                        .child(text.to_string())
+                        .when(columns[i].1 && !rows.is_empty(), |d| d.justify_end())
+                        // Wraps if the column is narrower than planned,
+                        // rather than running into the next one.
+                        .child(div().min_w_0().debug_selector(|| format!("words-{text}")).child(Words(text.to_string().into())))
                 };
                 let body: Vec<_> = rows.iter().take(TABLE_ROWS).enumerate().map(|(r, row)| {
                     let url = row.url.clone();
@@ -557,6 +576,8 @@ impl Genie {
                 }).collect();
                 let more = rows.len().saturating_sub(TABLE_ROWS);
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .text_size(theme::sz(12.))
@@ -660,7 +681,7 @@ impl Genie {
                 let widths = figure::share_columns(&markdown::cell_needs(head, rows), self.width() - 60.);
                 let cells = |cells: &[Spans], r: usize| {
                     div().flex().children(cells.iter().enumerate().map(|(c, spans)| {
-                        div().w(relative(widths[c].0)).flex_none().when(widths[c].1, |d| d.whitespace_nowrap()).min_w_0().px_2().py_1().child(draw_spans(spans, ("cell", r * 100 + c)))
+                        div().debug_selector(|| format!("markdown-{r}-{c}")).w(relative(widths[c].0)).flex_none().min_w_0().px_2().py_1().child(draw_spans(spans, ("cell", r * 100 + c)))
                     })).into_any_element()
                 };
                 let rows = rows.iter().enumerate().map(|(r, row)| {
@@ -668,6 +689,8 @@ impl Genie {
                 });
                 div()
                     .id(("table", i))
+                    .w(px(self.width() - 60.))
+                    .max_w_full()
                     .flex()
                     .flex_col()
                     .text_size(theme::sz(13.))
@@ -683,13 +706,18 @@ impl Genie {
                 Drawn::Failed(error) => note(format!("Couldn't draw this: {}", brief(error))).into_any_element(),
                 Drawn::Done(node, _) => {
                     let mut scope = Scope { inline: true, width: self.width() - CHAT_INSET, ..Scope::new("") };
+                    // An exact width: left to itself the box can shrink to its
+                    // contents, and columns are shares of the full width.
                     let body = div()
+                        .debug_selector(|| "drawing".into())
+                        .w(px(self.width() - CHAT_INSET + 26.))
+                        .max_w_full()
                         .p_3()
                         .rounded_md()
                         .border_1()
                         .border_color(theme::border())
                         .bg(theme::bg_dark())
-                        .child(self.draw_node(node, &mut scope, cx));
+                        .child(self.draw_tree(node, &mut scope, cx));
                     div().id(("drawing", i)).child(self.appear(body, "drawing".into())).into_any_element()
                 }
             },

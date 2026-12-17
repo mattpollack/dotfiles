@@ -63,16 +63,21 @@ pub enum Click {
     Ask(String),
 }
 
+/// `keys` says which child is which from one drawing to the next, so that those
+/// that move can be seen to.
 #[derive(Debug)]
 pub enum Node {
-    Stack { row: bool, gap: f32, pad: f32, grow: bool, children: Vec<Node> },
+    /// `grow` is its share of the room left over; 0 for only what it needs.
+    Stack { row: bool, gap: f32, pad: f32, grow: f32, children: Vec<Node>, keys: Vec<String> },
     Text { text: String, size: f32, color: String, mono: bool, bold: bool },
     Icon { icon: Icon, size: f32 },
     Button { label: String, on_click: Click },
-    Card { title: String, note: String, children: Vec<Node> },
-    Grid { cols: u16, children: Vec<Node> },
+    Card { title: String, note: String, children: Vec<Node>, keys: Vec<String> },
+    Grid { cols: u16, children: Vec<Node>, keys: Vec<String> },
     Figure(Figure),
     List { items: Rc<Vec<Item>>, on_select: Option<Function> },
+    /// One of the extension's terminals: `rows` high, or sharing the room.
+    Terminal { id: String, rows: Option<u16>, grow: f32 },
     Divider,
 }
 
@@ -81,6 +86,24 @@ impl Node {
         match self {
             Node::Stack { children, .. } | Node::Card { children, .. } | Node::Grid { children, .. } => children,
             _ => &[],
+        }
+    }
+
+    /// What to know it by when it has no `key`: what it is called, if that is
+    /// unlikely to change, or else only what sort of thing it is.
+    fn name(&self) -> String {
+        match self {
+            Node::Card { title, .. } => format!("card {title}"),
+            Node::Button { label, .. } => format!("button {label}"),
+            Node::Terminal { id, .. } => format!("terminal {id}"),
+            Node::Stack { row: true, .. } => "row".into(),
+            Node::Stack { .. } => "column".into(),
+            Node::Text { .. } => "text".into(),
+            Node::Icon { .. } => "icon".into(),
+            Node::Grid { .. } => "grid".into(),
+            Node::Figure(_) => "figure".into(),
+            Node::List { .. } => "list".into(),
+            Node::Divider => "divider".into(),
         }
     }
 
@@ -114,7 +137,7 @@ impl Node {
             Node::List { items, .. } => items.is_empty(),
             Node::Text { text, .. } => text.is_empty(),
             Node::Divider => true,
-            Node::Button { .. } | Node::Icon { .. } => false,
+            Node::Button { .. } | Node::Icon { .. } | Node::Terminal { .. } => false,
         }
     }
 
@@ -154,6 +177,21 @@ impl Node {
             return Err("a widget is one short row; this has over 40 elements".into());
         }
         Ok(())
+    }
+
+    pub fn terminals(&self) -> Vec<&str> {
+        match self {
+            Node::Terminal { id, .. } => vec![id],
+            _ => self.children().iter().flat_map(Node::terminals).collect(),
+        }
+    }
+
+    /// Takes whatever room there is, and scrolls by itself within it.
+    pub fn fills(&self) -> bool {
+        match self {
+            Node::List { .. } | Node::Terminal { rows: None, .. } => true,
+            _ => self.children().iter().any(Node::fills),
+        }
     }
 
     /// The first list in the tree: the one the arrow keys drive.
@@ -251,6 +289,17 @@ impl Item {
     }
 }
 
+/// `grow`: true, or a number to take more than others do.
+fn share(t: &Table, kind: &str) -> Result<Option<f32>, String> {
+    match t.get("grow").map_err(|e| e.to_string())? {
+        Value::Nil => Ok(None),
+        Value::Boolean(grow) => Ok(Some(grow as u8 as f32)),
+        Value::Integer(n) => Ok(Some((n as f32).clamp(0., 100.))),
+        Value::Number(n) if n.is_finite() => Ok(Some((n as f32).clamp(0., 100.))),
+        _ => Err(format!("ui.{kind}: `grow` is true or a number")),
+    }
+}
+
 pub fn parse(value: Value) -> Result<Node, String> {
     parse_at(value, 0, &mut 0)
 }
@@ -266,29 +315,40 @@ fn parse_at(value: Value, depth: usize, count: &mut usize) -> Result<Node, Strin
     let kind: String = get(&t, "type", "?")?.ok_or("expected a ui.* element, got a plain table")?;
     let k = kind.as_str();
     let mut children = Vec::new();
+    let mut names = Vec::new();
     if matches!(k, "column" | "row" | "card" | "grid") {
         for i in 1..=t.raw_len() {
             let child: Value = t.get(i).map_err(|e| e.to_string())?;
             // `cond and ui.x{}` leaves false behind; treat it as absent.
             if !matches!(child, Value::Nil | Value::Boolean(false)) {
-                children.push(parse_at(child, depth + 1, count)?);
+                let given = match child.as_table().map(|c| c.get::<Value>("key")) {
+                    Some(Ok(Value::Nil)) | None => None,
+                    Some(Ok(key)) => Some(text_of(key, "`key`")?),
+                    Some(Err(e)) => return Err(e.to_string()),
+                };
+                let node = parse_at(child, depth + 1, count)?;
+                names.push(given.map_or_else(|| node.name(), |key| format!("key {key}")));
+                children.push(node);
             }
         }
     }
+    let keys = crate::motion::distinct(names);
     match k {
         "card" => Ok(Node::Card {
             title: get(&t, "title", k)?.unwrap_or_default(),
             note: get(&t, "note", k)?.unwrap_or_default(),
             children,
+            keys,
         }),
-        "grid" => Ok(Node::Grid { cols: get::<u16>(&t, "cols", k)?.unwrap_or(2).clamp(1, 6), children }),
+        "grid" => Ok(Node::Grid { cols: get::<u16>(&t, "cols", k)?.unwrap_or(2).clamp(1, 6), children, keys }),
         "column" | "row" => {
             Ok(Node::Stack {
                 row: k == "row",
                 gap: get(&t, "gap", k)?.unwrap_or(8.),
                 pad: get(&t, "pad", k)?.unwrap_or(0.),
-                grow: get(&t, "grow", k)?.unwrap_or(false),
+                grow: share(&t, k)?.unwrap_or(0.),
                 children,
+                keys,
             })
         }
         "text" => {
@@ -323,6 +383,14 @@ fn parse_at(value: Value, depth: usize, count: &mut usize) -> Result<Node, Strin
             let rows: Table = get(&t, "items", k)?.ok_or("ui.list needs `items`")?;
             let items = Item::parse_all(rows, "ui.list")?;
             Ok(Node::List { items: Rc::new(items), on_select: get(&t, "on_select", k)? })
+        }
+        "terminal" => {
+            let id: Value = t.get(1).map_err(|e| e.to_string())?;
+            Ok(Node::Terminal {
+                id: text_of(id, "ui.terminal: first value")?,
+                rows: get::<u16>(&t, "rows", k)?.map(|r| r.clamp(1, 200)),
+                grow: share(&t, k)?.filter(|g| *g > 0.).unwrap_or(1.),
+            })
         }
         "divider" => Ok(Node::Divider),
         other => match figure::parse(other, &t)? {

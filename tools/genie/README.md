@@ -17,6 +17,7 @@ cargo run --release -- check file.lua  # test an extension without the window
 | `/` | Search extensions and their commands; `/name argument` passes an argument |
 | `!` | Run a shell command, such as `!git status`. `cd` sticks, and the up arrow recalls |
 | escape | Clear, close the reply, go back to the view underneath, then hide |
+| cmd-t | Type straight into a terminal in the view, or go back to the input |
 | cmd-shift-l | Ignore the window layouts that extensions and drawings ask for, or allow them again |
 | cmd-k | Everything that can be done with the selected item, or with text selected in another app |
 | cmd-. / cmd-n / cmd-q | Stop Claude / new conversation / quit |
@@ -59,6 +60,32 @@ underneath, as it was left, and the window returns to what that one wants. The t
 place while results come and go, background code cannot move the window, and it always stays on
 screen.
 
+## Shortcuts
+
+Extensions can have their own shortcuts, in three places: a view (`keys`), a kind of item (`key` on
+an action) or all of genie (`key` on a command). What is in front decides, as with window layout: a
+press goes to the open view, else to the selected item, else to a command, and only one thing runs.
+A view behind another gets its keys back when you return to it. The ones that work right now are shown
+in a strip under the results, where they can be clicked, and in cmd-k.
+If two extensions want one key in the same place, the first by name has it and the clash is shown.
+Genie's own keys and plain typing cannot be taken, and no shortcut works outside genie's window.
+
+## Terminals
+
+An extension can show terminals and arrange them in rows, columns and grids (`ui.terminal`). The text
+input stays the main input, and the extension decides where what you type goes. cmd-t, or a click, sends
+every key straight to a terminal instead, for vim, tmux and the like; cmd-t again takes them back,
+as does hiding genie. Drag to select, cmd-c and cmd-v copy and paste, and shift keeps the mouse from a
+program that uses it. They keep running while genie is hidden and end when it quits.
+
+## Movement
+
+Changes animate by default, in extensions too: the window slides between sizes with the text area
+kept still, elements glide to new places, new ones fade in, the highlight moves between rows, and bars
+and charts grow to their values. Each takes under half a second and nothing waits for it: keys and
+clicks work throughout. An extension can opt out with `animate = false`. Reduce Motion in macOS's
+Accessibility settings turns it all off, from the next launch.
+
 ## Widgets
 
 An extension can also keep a small `widget` on screen in every mode, in a bar under the input or
@@ -74,6 +101,9 @@ each one on or off.
   State is kept across reloads, and a version that fails to load never replaces one that works.
 - `platform.rs`: sources, actions, previews, commands, events, watches and Claude's tools.
 - `db.rs`: each extension's SQLite database, and what its SQL may not do.
+- `terminal.rs`, `terminals.rs`: programs on ptys, drawn with `alacritty_terminal` keeping the screen; and
+  which one has the keyboard.
+- `motion.rs`: animation, by comparing each frame with the last.
 - `layout.rs`: where the window goes, and who decides.
 - `figure.rs`, `markdown.rs`, `draw.rs`: charts and the like, Claude's replies, and painting both.
 - `shell.rs`: `!` commands.
@@ -98,6 +128,10 @@ Extensions have no file or network access. Running
 a command needs your approval, per program, and editing the file revokes it. The exception is
 the unmodified `search.lua`, which may run `mdfind` and `open`. Approving a program
 lets that version run it with any arguments, so be careful with shells and interpreters.
+
+Starting a terminal needs the same approval, and lets that version of the extension type into it: in
+a shell that means running anything, though only on a key or click of yours. Once edited, it has
+to ask before typing again. Programs in a terminal cannot read or set the clipboard.
 
 An extension's SQL reaches only its own database, up to 256 MB: it cannot open or write another
 file. The database is not encrypted.

@@ -27,8 +27,10 @@ extensions over a private view.
 | Make things findable in search | `source` |
 | Do something with a PR, file, link... from anywhere | `actions` |
 | Show details beside a selected item | `preview` |
-| Run something by name or key | `commands` |
+| Run something by name | `commands` |
+| Give something a keyboard shortcut | `key` on an action or command, or `keys` for a view; see Shortcuts |
 | Show a screen of its own | `view` |
+| Run an interactive program, or several side by side | `ui.terminal` in a `view`; see Terminals |
 | Keep something always visible | `widget` |
 | Show a list above the search bar | `widget` with `place = "top"` |
 | Answer a question with something interactive or live | `view` with `inline = true` |
@@ -45,6 +47,7 @@ return {
   title = "Pull requests",
   mode = false,                           -- true makes it a text mode, see below
   collapse = true,                        -- false keeps the results area when it is empty
+  animate = true,                         -- false makes changes to the view jump; see Movement
   state = { prs = {}, query = "" },      -- plain data only; survives reloads
   persist = { "query" },                  -- state keys that also survive quitting; not for secrets
   schema = { "create table ..." },        -- a database of its own; see Storage
@@ -58,7 +61,7 @@ return {
     submit_label = "Open",                -- shown in the footer
     on_change = function(state, text) state.query = text end,
     on_submit = function(state, text, selected, item) return false end,
-    on_arrow = function(state, way) end,  -- "left" or "right", pressed with nothing typed
+    on_arrow = function(state, way) end,  -- "left" or "right"; only while the input is empty
     context = function(state) return "what you should know about the screen" end,
   },
 }
@@ -70,14 +73,23 @@ use a new key if its meaning changes.
 
 ## The input
 
-The text input always exists and its default is to prompt you. `on_submit` can redirect it:
+The text input is the main input, always: it exists in every view, keeps the focus, and everything
+typed goes to it. There are no other text fields and nothing to tab between. An extension doesn't
+add inputs, it changes what this one does while its view is in front: what typing filters
+(`on_change`), what enter does (`on_submit`), and what it is for (`label`, `placeholder`). To ask
+for a value, change the placeholder and read it in `on_submit`.
+
+By default it prompts you. `on_submit` can redirect it:
 
 - `return true`: handled, nothing is sent.
 - `return "text"`: send this prompt instead.
 - anything else: send what was typed.
 
-`on_arrow` suits moving between pages. It works in AI mode too, but not while a reply covers the
-view. Up and down always belong to the list.
+`on_arrow` suits moving between pages, but **left and right only reach it while the input is
+empty**. Once anything is typed they move the cursor in the text. So never make it the only way to
+do something: add a shortcut, such as cmd-] and cmd-[, that works while typing too. It works in AI
+mode, but not while a reply covers the view. Up and down always belong to the list, and move in
+the text instead when it has several lines.
 
 `selected` is the highlighted list item's `id`, or nil, and `item` is all of it. With no
 `on_submit` and no text, enter runs the item's first action. When nothing matches, return false so
@@ -132,13 +144,63 @@ commands = {
 ```
 
 A command appears in search and `/`. A person gives `arg` by typing `/start ENG-12`; it is nil
-if they leave it out or use the key, so handle that. `key` needs cmd or ctrl, works while genie is open, and is
-refused if taken. Leave it out unless asked for one. `tool` describes a command or action for you, and lets you call it with
+if they leave it out or use the key, so handle that. `key` is under
+Shortcuts. `tool` describes a command or action for you, and lets you call it with
 `genie ctl run ext/start ENG-12`; for an action, pass an item from `genie ctl query` as JSON.
 Returned text is the reply, which a person
 sees as a notification. Or call `genie.reply(text)` later from a `genie.run` callback. Only
 add `tool` to things that are safe for you to run unasked: prefer reading over changing, and say
 in the description what it changes.
+
+## Shortcuts
+
+Shortcuts are there so that people never leave what they are doing: hands stay on the keyboard,
+focus stays in the text input, and nobody has to reach for the mouse, open another view or
+switch app for a common step. They work while something is half typed, and leave it alone.
+
+**Use them often.** Whenever you build or change a view, give a shortcut to each thing people will do
+repeatedly: refresh, open, copy, approve, next page, mark done. Anything with a button should
+usually have one. Prefer a shortcut that acts on the selected item in place to opening a view for it.
+
+**Make them plain to see.** Genie shows every shortcut that works right now in a strip under the
+results, with its `title`, and in cmd-k. So write titles as short verbs, "Refresh" or "Copy link",
+keep to about five at a time so that the strip is easy to read, and use `when` to hide the ones that do
+nothing. On a button for the same thing, put the key in its label: `"Refresh ⌘R"`. When you finish,
+tell the person the shortcuts you added.
+
+Where a shortcut is declared decides where it works. Use the narrowest place that fits:
+
+| Works | Declare it as |
+|---|---|
+| While this extension's view is in front | `keys`, below |
+| While an item of some kind is selected, in any view | `key = "cmd-m"` on the action |
+| Everywhere in genie | `key = "cmd-shift-s"` on the command |
+
+```lua
+keys = {
+  { key = "cmd-r", title = "Refresh", run = function(state, item) end },
+  { key = "cmd-backspace", title = "Delete note",
+    when = function(state, item) return item ~= nil end,   -- optional; only reads
+    run = function(state, item) end },
+},
+```
+
+`item` is the selected list item, or nil. Use `when` if a shortcut only makes sense on one page or
+for some items: while it is false the key is free for the next in line. Two entries may share a key
+if their `when`s differ; the first that is true runs.
+
+One thing runs per press: the view in front, else the selected item's action, else the command. So
+the same key in different places is fine, and a view behind another has none. Two extensions
+wanting one key in the same place is reported as a problem. `genie ctl list` shows every key in
+use: check it first, and don't reuse an everywhere key in a view without a reason.
+
+- Every key needs cmd or ctrl, since the rest is typing. Genie keeps cmd with q . n k t a c v x z,
+  enter and the arrows, cmd-shift-l, ctrl-a and ctrl-e. `genie check` reports these. Only a view's
+  `keys` may take cmd with an arrow, which otherwise moves the cursor in the text: use `when`, and
+  keep it for moving between panes or the like.
+- Enter, escape, tab and plain arrows are not available here; see `on_submit` and `on_arrow`.
+- Holding a key runs it once. Give one to something destructive only if asked.
+- Everywhere keys are scarce: use one only for something worth doing from any view.
 
 ## Inline views
 
@@ -229,6 +291,60 @@ is always one choice and cannot be removed or restyled.
 When the view is blank (an empty list, no text) the window shrinks to the input. A mode should
 return an empty list until something is typed.
 
+## Terminals
+
+`ui.terminal` shows a real terminal: a shell, `tmux attach`, `claude`, vim, a log. Start it in a
+handler, then place it in the view like any element:
+
+```lua
+on_open = function(state)                     -- starting one that is running does nothing
+  genie.terminal.start("shell", nil, { cwd = genie.home .. "/dotfiles" })  -- nil: their login shell
+  genie.terminal.start("log", { "tail", "-f", "/tmp/app.log" })
+end,
+view = function(state)
+  return ui.row {
+    ui.terminal { "shell", grow = 2 },        -- twice the width of the column
+    ui.column { ui.text "Log", ui.terminal "log", ui.terminal { "tests", rows = 8 } },
+  }, { width = 1300, height = 800 }
+end,
+input = {
+  placeholder = "Run in the shell…", submit_label = "Run",
+  on_submit = function(state, text)
+    genie.terminal.send("shell", text .. "\n")
+    genie.set_input("")
+    return true
+  end,
+},
+keys = {
+  { key = "cmd-r", title = "Run tests", run = function(state)
+    genie.terminal.start("tests", { "cargo", "test" }, { cwd = state.repo })
+  end },
+},
+on = { terminal_ended = function(state, e) end },   -- e.id, e.code; only its own
+```
+
+- Arrange them with `row`, `column` and `grid`. They share the space there is, `grow` giving one more
+  than others, or take `rows` lines. Give the window a size: text is about 7 points wide and 14
+  tall, so 80 columns need about 590. Each id can be shown once, and only in the main view.
+- **The text input is still the main input**: send what is typed with `on_submit`, and give common
+  steps a shortcut. For programs that need every key, such as vim, cmd-t or a click puts the keys
+  straight into a terminal and cmd-t takes them back; genie shows this, so don't explain it.
+  `genie.terminal.focus(id)` does the same from a handler. Use it only when the person has just asked
+  to be in that program.
+- While keys go to a terminal, only shortcuts with cmd work. Prefer those in a view that has one.
+- `send(id, text)` types text, with `"\n"` for enter. `select(id)` chooses which one cmd-t goes to,
+  and takes the keys along if they are going to another.
+  `stop(id)` ends and removes it. `list()` gives `{ id, title, running, code, current }`, and
+  `read(id, lines)` the text on screen, or the last `lines` lines; both work anywhere. What `read`
+  returns in `view` is only as new as the last redraw.
+- The person approves the program, as with `genie.run`, and again before changed code types into
+  it. Starting, typing and stopping need a key or click, so not background code or tools.
+- They keep running when the view closes, the file is edited or genie hides, and end when genie
+  quits. For work that must survive that, run tmux inside. Twelve at most.
+- Use `genie.run` when only the output matters: a terminal is for watching or interacting.
+- If someone may ask about what is in one, return `genie.terminal.read(id)` from `input.context`,
+  unless it could show secrets.
+
 ## Window layout
 
 `view` can return a second value saying how the window should be arranged while it is in front:
@@ -275,9 +391,12 @@ widget = {
 }
 ```
 
-- `top` sits above the input, full width, up to 150 points tall before it scrolls. It is the only
-  place that may hold a `ui.list`: give the items a `kind` and `url` and clicking opens them.
-  Arrow keys stay with search. Leave it blank when there is nothing to show.
+- `top` sits above the input, full width, up to 150 points tall before it scrolls; `height = 300`
+  in the widget changes that, from 60 to 400. With a `ui.list`, only the list scrolls and whatever
+  is above it stays as a header, so keep that short. It is the only place that may hold a
+  `ui.list`: give the items a `kind` and `url` and clicking opens them.
+  At home with nothing typed, up and down move through its list and enter does what a click does;
+  once there are results, the arrow keys are theirs. Leave it blank when there is nothing to show.
 - Elsewhere it is one row, about 260 points wide in the bar and 160 in the footer; the rest is cut off.
   Use a `ui.row` or a single element. `ui.list` is not allowed there: open the full view instead with
   `genie.open_extension("this-file")` from a button.
@@ -292,7 +411,7 @@ widget = {
 
 ## Elements
 
-- `ui.column { gap = 8, pad = 0, grow = false, child, child }`, `ui.row { ... }`.
+- `ui.column { gap = 8, pad = 0, grow = false, child, child }` (`grow` is true, or a number to take more than others), `ui.row { ... }`.
   `cond and ui.text "x"` is fine: false and nil children are skipped, but nil ends the list
   early, so prefer false.
 - `ui.text "hi"` or `ui.text { "hi", size = 14, color = "muted", mono = true, bold = true }`.
@@ -302,6 +421,7 @@ widget = {
   At most one per view. Arrow keys move the selection, clicking calls `on_select`, and enter
   calls `input.on_submit`, so set both.
 - `ui.icon { "/Applications/Notes.app", size = 48 }`, size 20 by default.
+- `ui.terminal "id"`: see Terminals.
 - `ui.divider {}`
 
 An icon, here or as an item's `icon`, is either an absolute path, which draws what Finder shows
@@ -312,6 +432,22 @@ field, copy `icon` too.
 Charts, tables, stats and more are under "Showing information" below. There is nothing else: no
 other images, colors outside that list or network. If a request
 needs more, say so instead of imitating it.
+
+## Movement
+
+Changes animate by themselves: elements glide to where they go next, new ones fade in, bars and
+charts grow to their values, and the window slides to a new size. Just return the new view; never
+fake movement with timers or state.
+
+- Genie has to know which element is which. It goes by a card's title, a button's label or a
+  terminal's id, and otherwise by order. When rows or cards are made from data that can be added
+  to, removed or reordered, give each a `key`: `ui.row { key = pr.id, ... }`. Without one they change
+  in place instead of moving. Any element can have a `key`.
+- Text that changes does so in place, so counters and clocks are fine. A changing card title or
+  button label looks like a new element: give it a `key`.
+- Rows of a `ui.list` change at once, to keep up with typing; only the highlight moves.
+- `animate = false` turns it off for one extension, for something that changes many times a
+  second. People who ask macOS to reduce motion get none.
 
 ## Actions (only inside handlers)
 
