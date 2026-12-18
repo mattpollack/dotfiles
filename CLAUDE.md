@@ -7,6 +7,8 @@ Portable dotfiles for macOS. Used standalone via `quick-setup.sh`, or as a git s
 ```
 home/       → symlinked to ~/           (.zshrc, .tmux.conf)
 config/     → symlinked to ~/.config/   (nvim/, tmux/, wezterm/, git/, ...)
+tools/      → standalone programs, built by quick-setup.sh and linked into ~/.local/bin
+              (pr-tour/: Rust + gpui PR review tour driven by Claude Code; see its README)
 ```
 
 ## Quick setup (macOS, no Nix)

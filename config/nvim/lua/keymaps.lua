@@ -20,12 +20,6 @@ vim.keymap.set("n", "N", "Nzz")
 vim.keymap.set("n", "<C-i>", "<C-i>zz")
 vim.keymap.set("n", "<C-o>", "<C-o>zz")
 
-local options = require('options')
-
-if options.is_work_computer() then
-  vim.api.nvim_set_keymap("i", "<C-y>", 'copilot#Accept("<CR>")', { silent = true, expr = true })
-end
-
 local builtin = require('telescope.builtin')
 local telescope = require("telescope")
 
@@ -152,37 +146,6 @@ end
 -- vim.keymap.set('n', '<leader>m}', 'm}', { desc = "[M]ark: Next bookmark (same type)" })
 -- vim.keymap.set('n', '<leader>m{', 'm{', { desc = "[M]ark: Previous bookmark (same type)" })
 -- vim.keymap.set('n', '<leader>md=', 'dm=', { desc = "[M]ark: [D]elete bookmark under cursor" })
-
--- [M]CP
--- vim.keymap.set('n', '<leader>mc', function()
---   local socket_path = '/tmp/nvim'
---   local servers = vim.fn.serverlist()
---   local is_running = false
---
---   -- Because server list's return type isn't consistent
---   if type(servers) == 'string' then
---     is_running = (servers == socket_path)
---   elseif type(servers) == 'table' then
---     for _, server in ipairs(servers) do
---       if server == socket_path then
---         is_running = true
---         break
---       end
---     end
---   end
---
---   -- Toggle running / stopping
---   if is_running then
---     vim.fn.serverstop(socket_path)
---     vim.notify('Neovim MCP server stopped', vim.log.levels.INFO)
---   else
---     if vim.fn.serverstart(socket_path) == '' then
---       vim.notify('Failed to start Neovim server on ' .. socket_path, vim.log.levels.WARN)
---     else
---       vim.notify('Neovim MCP server listening on ' .. socket_path, vim.log.levels.INFO)
---     end
---   end
--- end, { desc = "[M]CP Toggle Server" })
 
 
 return {

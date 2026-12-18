@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Command Bar",
+  "version": "0.1.0",
+  "description": "Arc-style command bar as the New Tab page: search open tabs, bookmarks, history and commands as you type.",
+  "permissions": ["tabs", "tabGroups", "history", "bookmarks", "topSites", "sessions", "search", "favicon", "storage"],
+  "background": { "service_worker": "background.js" },
+  "chrome_url_overrides": { "newtab": "newtab.html" },
+  "commands": {
+    "open-palette": {
+      "suggested_key": { "default": "Alt+Space", "mac": "Alt+Space" },
+      "description": "Open the command bar"
+    }
+  },
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

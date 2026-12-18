@@ -24,10 +24,6 @@ local function is_work_computer()
   return os.getenv("WORK_COMPUTER") ~= nil
 end
 
-vim.g.copilot_no_tab_map = true
-vim.g.copilot_assume_mapped = true
-vim.g.copilot_tab_fallback = ""
-
 return {
   is_work_computer = is_work_computer
 }

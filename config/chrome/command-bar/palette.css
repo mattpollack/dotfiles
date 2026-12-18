@@ -1,0 +1,93 @@
+/* Kanagawa Wave, same values as ../theme/gen.py */
+:root {
+  --bg: #1F1F28;
+  --panel: #16161D;
+  --panel-2: #1a1a22;
+  --border: #363646;
+  --fg: #DCD7BA;
+  --fg-dim: #C8C093;
+  --fg-faint: #727169;
+  --accent: #7E9CD8;
+  --select: #223249;
+  --yellow: #E6C384;
+  --green: #98BB6C;
+  --violet: #957FB8;
+  --orange: #FFA066;
+  --font: -apple-system, system-ui, "Inter", sans-serif;
+  --mono: ui-monospace, "JetBrainsMono Nerd Font", "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.45 var(--font);
+  display: flex;
+  justify-content: center;
+}
+main {
+  width: min(720px, 92vw);
+  margin-top: 18vh;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.bar {
+  display: flex; align-items: center; gap: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 16px;
+  box-shadow: 0 20px 60px rgba(0,0,0,.35);
+}
+.bar:focus-within { border-color: var(--accent); }
+.prompt { color: var(--accent); font-size: 22px; line-height: 1; width: 16px; text-align: center; }
+.prompt.cmd { color: var(--violet); }
+#q {
+  flex: 1; background: transparent; border: 0; outline: 0;
+  color: var(--fg); font: 18px var(--font); caret-color: var(--accent);
+}
+#q::placeholder { color: var(--fg-faint); }
+.hint { color: var(--fg-faint); font: 11px var(--mono); border: 1px solid var(--border); border-radius: 5px; padding: 2px 6px; }
+
+#results { list-style: none; margin: 0; padding: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
+#results:empty { display: none; }
+#results li {
+  display: grid; grid-template-columns: 20px 1fr auto; gap: 12px; align-items: center;
+  padding: 8px 10px; border-radius: 8px; cursor: default;
+}
+#results li[aria-selected="true"] { background: var(--select); }
+#results li img { width: 16px; height: 16px; border-radius: 3px; justify-self: center; }
+#results li .glyph { justify-self: center; color: var(--fg-dim); font-size: 14px; }
+#results .text { min-width: 0; }
+#results .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#results .sub { font: 12px var(--mono); color: var(--fg-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#results .kind { font: 11px var(--mono); color: var(--fg-faint); text-transform: uppercase; letter-spacing: .05em; }
+#results .kind.tab { color: var(--green); }
+#results .kind.bookmark { color: var(--yellow); }
+#results .kind.command { color: var(--violet); }
+#results .kind.go { color: var(--accent); }
+#results .kind.closed { color: var(--orange); }
+
+#starter { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+#starter.hidden { display: none; }
+#starter h2 { font: 11px var(--mono); color: var(--fg-faint); text-transform: uppercase; letter-spacing: .08em; margin: 0 0 8px 4px; }
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.grid a {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 12px 6px; border-radius: 10px; color: var(--fg-dim); text-decoration: none; font-size: 12px;
+  background: var(--panel-2); border: 1px solid transparent;
+}
+.grid a:hover { border-color: var(--border); color: var(--fg); }
+.grid a span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.grid img { width: 20px; height: 20px; }
+.list { list-style: none; margin: 0; padding: 0; }
+.list li { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 8px; color: var(--fg-dim); font-size: 13px; cursor: default; }
+.list li:hover { background: var(--panel-2); color: var(--fg); }
+.list li img { width: 14px; height: 14px; }
+.list li span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list .empty { color: var(--fg-faint); }
+
+footer { display: flex; gap: 18px; justify-content: center; color: var(--fg-faint); font-size: 12px; }
+footer kbd { font: 11px var(--mono); border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; margin-right: 4px; }

@@ -33,4 +33,8 @@ config.set_environment_variables = {
 -- Set tmux as default program
 config.default_prog = { 'tmux' }
 
+-- Notify Neovim of native-mux pane layout changes (see nvim-bridge.lua).
+-- Only matters for panes running nvim directly, not under tmux.
+require('nvim-bridge').apply_to_config(config, { poll_ms = 250 })
+
 return config

@@ -54,6 +54,26 @@ npm install -g @mockoon/cli
 echo ""
 
 # ============================================================================
+# Claude Code MCP servers
+# ============================================================================
+
+echo "Registering Claude Code MCP servers..."
+echo ""
+if command -v claude &>/dev/null; then
+    # Neovim bridge. nvim auto-starts a per-tmux-session socket
+    # (config/nvim/lua/nvim-mcp.lua); the resolver below computes the matching
+    # socket name so Claude attaches to the right instance automatically.
+    if ! claude mcp get nvim &>/dev/null; then
+        claude mcp add nvim -s user -- "$HOME/.config/claude/bin/nvim-mcp-resolve.sh"
+    else
+        echo "  nvim MCP server already registered"
+    fi
+else
+    echo "  Skip: claude CLI not found"
+fi
+echo ""
+
+# ============================================================================
 # Helper Functions
 # ============================================================================
 
@@ -138,6 +158,30 @@ if [ -f "$TMUX_PLUGIN_DIR/tpm/bin/install_plugins" ]; then
     "$TMUX_PLUGIN_DIR/tpm/bin/install_plugins"
 fi
 
+echo ""
+
+# ============================================================================
+# Rust tools (tools/)
+# ============================================================================
+
+echo "Building Rust tools..."
+echo ""
+
+# Homebrew's rustup is keg-only, so it is not on PATH by default.
+RUSTUP_BIN="$BREW_PREFIX/opt/rustup/bin"
+if [ -x "$RUSTUP_BIN/rustup" ]; then
+    export PATH="$RUSTUP_BIN:$PATH"
+    rustup toolchain list | grep -q stable || rustup default stable
+    if cargo build --release --locked --manifest-path "$DOTFILES_DIR/tools/pr-tour/Cargo.toml"; then
+        mkdir -p "$HOME/.local/bin"
+        ln -sf "$DOTFILES_DIR/tools/pr-tour/target/release/pr-tour" "$HOME/.local/bin/pr-tour"
+        echo "  Link: $HOME/.local/bin/pr-tour"
+    else
+        echo "  Skip: pr-tour failed to build"
+    fi
+else
+    echo "  Skip: rustup not found"
+fi
 echo ""
 
 # ============================================================================

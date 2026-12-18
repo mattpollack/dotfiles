@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "Single New Tab",
+  "version": "0.1.0",
+  "description": "Keeps at most one empty New Tab page per window: opening another focuses the existing one instead.",
+  "permissions": ["tabs"],
+  "background": { "service_worker": "background.js" }
+}

@@ -219,9 +219,3 @@ vim.schedule(function()
 
   -- Note: vim-tmux-navigator sets up its own default keymaps (C-h/j/k/l)
 end)
-
--- Conditional plugins (AI assistants)
-local options = require('options')
-if options.is_work_computer() then
-  vim.pack.add({ { src = "https://github.com/github/copilot.vim" } })
-end

@@ -1,0 +1,8 @@
+<!doctype html>
+<!--
+  Chrome always hands keyboard focus to the omnibox on a New Tab page, and a
+  page served under chrome://newtab cannot take it back. Redirecting to a plain
+  extension URL sidesteps that rule so the palette input can focus itself.
+-->
+<meta charset="utf-8">
+<script src="newtab.js"></script>

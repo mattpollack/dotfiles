@@ -7,6 +7,7 @@ require('theme')
 require('lsp')
 require('mdserve')
 require('tmux-bridge')
+require('wezterm-bridge')
 
 -- Initialize clustering
 local cluster = require('nvim-clustering')
@@ -22,3 +23,6 @@ pane_balancer.setup({
   min_pane_width = 20,
   debug = false, -- Set to true for debugging
 })
+
+-- Claude Code <-> Neovim bridge over tmux (lua/claude-tmux, mcp/server.lua)
+require('claude-tmux').setup()

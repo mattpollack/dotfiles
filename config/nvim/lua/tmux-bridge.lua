@@ -1,5 +1,6 @@
 local M = {}
 
+M.name = 'tmux'
 M._initialized = false
 M.handlers = {}
 
@@ -48,6 +49,8 @@ end
 function M.in_tmux()
   return vim.env.TMUX ~= nil
 end
+
+M.in_mux = M.in_tmux
 
 --- Get current tmux pane ID
 ---@return string|nil
@@ -136,6 +139,28 @@ function M.get_window_size()
     }
   end
   return nil
+end
+
+--- Resize panes to absolute widths.
+--- Same signature as wezterm-bridge.resize_panes() so pane-balancer can call
+--- either; tmux makes this easy since `resize-pane -x` is absolute.
+---@param targets table Ordered list of { id = pane_id, width = cols }
+---@param threshold number|nil Skip panes whose width is already within this
+---@return number moved Number of panes resized
+function M.resize_panes(targets, threshold)
+  threshold = threshold or 0
+  local moved = 0
+
+  for _, t in ipairs(targets) do
+    local info = M.get_pane_info(t.id)
+    if info and info.width and math.abs(t.width - info.width) > threshold then
+      if M.tmux(string.format('resize-pane -t %s -x %d', t.id, t.width)) then
+        moved = moved + 1
+      end
+    end
+  end
+
+  return moved
 end
 
 -- Standard event names

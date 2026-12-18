@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Kanagawa Wave",
+  "version": "1.0",
+  "description": "Kanagawa Wave palette for the Chrome frame, generated from dotfiles/config/chrome/theme/gen.py",
+  "theme": {
+    "colors": {
+      "frame": [22, 22, 29],
+      "frame_inactive": [24, 24, 32],
+      "toolbar": [31, 31, 40],
+      "tab_text": [220, 215, 186],
+      "tab_background_text": [200, 192, 147],
+      "tab_background_text_inactive": [114, 113, 105],
+      "bookmark_text": [200, 192, 147],
+      "toolbar_button_icon": [200, 192, 147],
+      "omnibox_background": [34, 50, 73],
+      "omnibox_text": [220, 215, 186],
+      "ntp_background": [31, 31, 40],
+      "ntp_text": [220, 215, 186],
+      "ntp_link": [126, 156, 216],
+      "button_background": [42, 42, 55]
+    },
+    "properties": {
+      "ntp_logo_alternate": 1
+    }
+  }
+}
